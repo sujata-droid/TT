@@ -26,8 +26,15 @@ SHM_STRUCT = __import__("struct").Struct("<IIIIqddddiBBBB")
 #                               -45.65, -60.1, -86.6, -95.8, -107.9  (SB negative)
 # Combined linear regression fit:  Actual_CANT = SCALE × Measured + OFFSET
 # Residual error across all test points: ≤ ±0.6 mm
-CURVE_CANT_SCALE  = 1.072952   # scale to correct sensor under-reading
-CURVE_CANT_OFFSET = -1.059316  # mm additive offset after scaling
+CURVE_CANT_SCALE  = 1.084818   # scale to correct sensor under-reading
+CURVE_CANT_OFFSET = 0.429844   # mm additive offset after scaling
+
+# ── Track Gauge calibration coefficients ──────────────────────────────────────
+# Derived from field calibration tests (Reference 1670.0–1685.7 mm):
+#   Actual_Gauge = GAUGE_CAL_SCALE × Measured_Gauge + GAUGE_CAL_OFFSET
+# Reduces raw error (+1.1 to +3.9 mm) to ≤ ±0.5 mm on most points.
+GAUGE_CAL_SCALE   = 1.171522
+GAUGE_CAL_OFFSET  = -290.646915
 
 DISPLAY_DECIMALS = 2
 TWIST_DISPLAY_DECIMALS = 2
@@ -386,7 +393,12 @@ class SharedMemoryBridge:
             cross = cc_scale * cross + cc_offset
 
         twist = frame.twist_mm_per_m
-        gauge = frame.gauge_mm
+
+        # Step 3: Apply Track Gauge linear calibration (corrects slope + offset)
+        gc = self.cfg.get("gauge_cal", {})
+        gc_scale  = float(gc.get("scale",  GAUGE_CAL_SCALE))
+        gc_offset = float(gc.get("offset", GAUGE_CAL_OFFSET))
+        gauge = gc_scale * frame.gauge_mm + gc_offset
         # Use sensor_service's direct calibrated chainage_m from shared memory,
         # which accurately accounts for PRU 4X vs GPIO 2X decode.
         if frame.chainage_m != 0.0 or frame.encoder_count == 0:

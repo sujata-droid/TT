@@ -24,10 +24,16 @@
     "calibrated": true
   },
   "curve_cal": {
-    "scale": 1.072952,
-    "offset": -1.059316,
+    "scale": 1.084818,
+    "offset": 0.429844,
     "calibrated": true,
-    "_note": "Curved-track CANT correction: Actual=scale×cross+offset. From field tests NB+SB 44.9-107mm ref."
+    "_note": "Curved-track CANT correction: Actual=scale×cross+offset. From field tests 1.5-110mm ref."
+  },
+  "gauge_cal": {
+    "scale": 1.171522,
+    "offset": -290.646915,
+    "calibrated": true,
+    "_note": "Track Gauge linear correction: Actual=scale×gauge+offset. From field tests 1670.0-1685.7mm ref."
   },
   "gnss": {
     "ref_ch": 0.0,
