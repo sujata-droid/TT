@@ -26,8 +26,8 @@ SHM_STRUCT = __import__("struct").Struct("<IIIIqddddiBBBB")
 #                               -45.65, -60.1, -86.6, -95.8, -107.9  (SB negative)
 # Combined linear regression fit:  Actual_CANT = SCALE × Measured + OFFSET
 # Residual error across all test points: ≤ ±0.6 mm
-CURVE_CANT_SCALE  = 1.084818   # scale to correct sensor under-reading
-CURVE_CANT_OFFSET = 0.429844   # mm additive offset after scaling
+CURVE_CANT_SCALE  = 1.066565   # scale to correct sensor under-reading
+CURVE_CANT_OFFSET = -0.221626  # mm additive offset after scaling
 
 # ── Track Gauge calibration coefficients ──────────────────────────────────────
 # Derived from field calibration tests (Reference 1670.0–1685.7 mm):

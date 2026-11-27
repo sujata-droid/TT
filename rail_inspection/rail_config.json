@@ -24,10 +24,10 @@
     "calibrated": true
   },
   "curve_cal": {
-    "scale": 1.084818,
-    "offset": 0.429844,
+    "scale": 1.066565,
+    "offset": -0.221626,
     "calibrated": true,
-    "_note": "Curved-track CANT correction: Actual=scale×cross+offset. From field tests 1.5-110mm ref."
+    "_note": "Curved-track CANT correction: Actual=scale×cross+offset. From field tests 10.2-110mm ref (Trolley 2)."
   },
   "gauge_cal": {
     "scale": 1.171522,

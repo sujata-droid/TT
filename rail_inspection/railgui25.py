@@ -249,8 +249,8 @@ _DEF = {
     "adc":       {"zero": 2048,  "mpc": 0.0684, "factor": 1.0, "calibrated": False},
     "incl":      {"offset": 7.7428, "factor": 0.9913, "calibrated": True},
     # Curved-track CANT correction: Actual = scale × calibrated_cross + offset
-    # From field tests (1.5–110.0 mm reference range).
-    "curve_cal": {"scale": 1.084818, "offset": 0.429844, "calibrated": True},
+    # From field tests (10.2–110.0 mm reference range, Trolley 2).
+    "curve_cal": {"scale": 1.066565, "offset": -0.221626, "calibrated": True},
     # Track Gauge linear correction: Actual = scale × measured_gauge + offset
     # From field tests (1670.0–1685.7 mm reference range).
     "gauge_cal": {"scale": 1.171522, "offset": -290.646915, "calibrated": True},
@@ -1377,8 +1377,8 @@ class SensorThread(QThread):
         if not track_mode.startswith("curve"):
             return cross
         cc = self.cfg.get("curve_cal", {})
-        scale  = float(cc.get("scale",  1.084818))
-        offset = float(cc.get("offset", 0.429844))
+        scale  = float(cc.get("scale",  1.066565))
+        offset = float(cc.get("offset", -0.221626))
         return scale * cross + offset
 
     def _spi(self):
