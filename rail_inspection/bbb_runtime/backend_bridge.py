@@ -20,6 +20,15 @@ SHM_MAGIC = 0x5241494C
 SHM_VERSION = 1
 SHM_STRUCT = __import__("struct").Struct("<IIIIqddddiBBBB")
 
+# ── Curved-track cross-level calibration coefficients ─────────────────────────
+# Derived from field calibration tests (North-Bound & South-Bound):
+#   Reference CANT values (mm): 44.9, 59.5, 85.6, 94.8, 107.0  (NB positive)
+#                               -45.65, -60.1, -86.6, -95.8, -107.9  (SB negative)
+# Combined linear regression fit:  Actual_CANT = SCALE × Measured + OFFSET
+# Residual error across all test points: ≤ ±0.6 mm
+CURVE_CANT_SCALE  = 1.072952   # scale to correct sensor under-reading
+CURVE_CANT_OFFSET = -1.059316  # mm additive offset after scaling
+
 DISPLAY_DECIMALS = 2
 TWIST_DISPLAY_DECIMALS = 2
 DISPLAY_HZ = 10
@@ -360,7 +369,22 @@ class SharedMemoryBridge:
         incl = self.cfg.get("incl", {})
         enc = self.cfg.get("encoder", {})
 
+        # Step 1: Apply straight-track inclinometer calibration (offset + scale factor)
         cross = (frame.cross_level_mm - float(incl.get("offset", 0.0))) * float(incl.get("factor", 1.0))
+
+        # Step 2: Apply curved-track CANT correction when a curve mode is active.
+        # The SCL3300 inclinometer under-reads cant on curved track (error grows with cant
+        # magnitude). The correction was derived from field tests at 5 reference cant levels
+        # (44.9 → 107 mm NB; -45.65 → -107.9 mm SB):
+        #   Actual CANT = scale × measured_cross + offset
+        # Coefficients are read from cfg["curve_cal"] (fallback to module constants).
+        track_mode = str(self.cfg.get("permissible_limits", {}).get("track_mode", "straight")).lower()
+        if track_mode.startswith("curve"):
+            cc = self.cfg.get("curve_cal", {})
+            cc_scale  = float(cc.get("scale",  CURVE_CANT_SCALE))
+            cc_offset = float(cc.get("offset", CURVE_CANT_OFFSET))
+            cross = cc_scale * cross + cc_offset
+
         twist = frame.twist_mm_per_m
         gauge = frame.gauge_mm
         # Use sensor_service's direct calibrated chainage_m from shared memory,

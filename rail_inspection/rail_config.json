@@ -23,6 +23,12 @@
     "factor": 0.9913,
     "calibrated": true
   },
+  "curve_cal": {
+    "scale": 1.072952,
+    "offset": -1.059316,
+    "calibrated": true,
+    "_note": "Curved-track CANT correction: Actual=scale×cross+offset. From field tests NB+SB 44.9-107mm ref."
+  },
   "gnss": {
     "ref_ch": 0.0,
     "calibrated": false

@@ -248,6 +248,9 @@ _DEF = {
     "encoder":   {"scale": _ENCODER_SCALE_MM_PER_COUNT, "factor": 1.123596, "calibrated": True},
     "adc":       {"zero": 2048,  "mpc": 0.0684, "factor": 1.0, "calibrated": False},
     "incl":      {"offset": 7.7428, "factor": 0.9913, "calibrated": True},
+    # Curved-track CANT correction: Actual = scale × calibrated_cross + offset
+    # From field tests (NB+SB combined, 44.9–107 mm reference range). Residual ≤ ±0.6 mm.
+    "curve_cal": {"scale": 1.072952, "offset": -1.059316, "calibrated": True},
     "gnss":      {"ref_ch": 0.0, "calibrated": False},
     "permissible_limits": {
         "track_mode": "straight",
@@ -1355,6 +1358,26 @@ class SensorThread(QThread):
                 "twist": twist, "dist": round(self._dist, 1),
                 "lat": 0.0, "lon": 0.0, "speed": 0.0}
 
+    def _apply_curve_correction(self, cross: float) -> float:
+        """Apply curved-track CANT correction when a curve track mode is active.
+
+        The SCL3300 inclinometer under-reads cant on curved track (the error grows
+        with cant magnitude). The correction is derived from field tests at 5 reference
+        cant levels (44.9–107 mm NB; -45.65 to -107.9 mm SB):
+            Actual CANT = scale × calibrated_cross + offset
+        Scale and offset are stored in cfg["curve_cal"] and default to the field-tested
+        values: scale=1.072952, offset=-1.059316.
+        """
+        track_mode = str(
+            self.cfg.get("permissible_limits", {}).get("track_mode", "straight")
+        ).lower()
+        if not track_mode.startswith("curve"):
+            return cross
+        cc = self.cfg.get("curve_cal", {})
+        scale  = float(cc.get("scale",  1.072952))
+        offset = float(cc.get("offset", -1.059316))
+        return scale * cross + offset
+
     def _spi(self):
         try:
             import spidev
@@ -1366,11 +1389,14 @@ class SensorThread(QThread):
             raw = (r[1] << 8) | r[2]
             if raw > 32767: raw -= 65536
             factor = self.cfg["incl"].get("factor", 1.0)
-            return round((raw / 16384.0 * 90.0 - self.cfg["incl"]["offset"]) * factor, 2)
+            cross = (raw / 16384.0 * 90.0 - self.cfg["incl"]["offset"]) * factor
+            cross = self._apply_curve_correction(cross)
+            return round(cross, 2)
         except Exception:
             pass
         pass
-        return round(random.gauss(0, 0.15) * self.cfg["incl"].get("factor", 1.0), 2)
+        cross = random.gauss(0, 0.15) * self.cfg["incl"].get("factor", 1.0)
+        return round(self._apply_curve_correction(cross), 2)
 
     def _sim(self):
         enc_factor = self.cfg["encoder"].get("factor", 1.0)
