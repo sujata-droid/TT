@@ -4428,6 +4428,7 @@ class FeatureLocationWidget(QFrame):
 
 class DataEntryPage(QWidget):
     sig_back = pyqtSignal()
+    sig_curve_active = pyqtSignal(bool)
 
     def __init__(self):
         super().__init__()
@@ -4500,6 +4501,21 @@ class DataEntryPage(QWidget):
         bottom_l.addWidget(back_btn)
         bottom_l.addStretch()
         root.addWidget(bottom_w)
+
+        for field in (
+            self._station_params._fields.get("Curve No"),
+            self._feature_panel._fields.get("Curve-In"),
+            self._feature_panel._fields.get("Curve Out"),
+        ):
+            if field is not None:
+                field.value_changed.connect(self._on_curve_inputs_changed)
+
+    def _on_curve_inputs_changed(self, _value=""):
+        curve_no = self._station_params._fields["Curve No"].value().strip()
+        curve_in = self._feature_panel._fields["Curve-In"].value().strip()
+        curve_out = self._feature_panel._fields["Curve Out"].value().strip()
+        is_curve = bool(curve_no or curve_in) and not bool(curve_out)
+        self.sig_curve_active.emit(is_curve)
 
     def push_sensor_data(self, d):
         for key, _, sensor_key, _, _, _ in _PARAM_TABLES:
@@ -5502,6 +5518,7 @@ class TrackApp(QWidget):
 
         self.entry = DataEntryPage()
         self.entry.sig_back.connect(lambda: self._goto(0))
+        self.entry.sig_curve_active.connect(self._on_data_entry_curve)
         self.stack.addWidget(self.entry)      # 2
 
         self.graph_pg = GraphPage()
@@ -5546,6 +5563,15 @@ class TrackApp(QWidget):
         global W, H, SCREEN_W, SCREEN_H
         W, H = geom.width(), geom.height()
         SCREEN_W, SCREEN_H = W, H
+
+    def _on_data_entry_curve(self, active):
+        curr_mode = str(
+            self.cfg.get("permissible_limits", {}).get("track_mode", "straight")
+        ).lower()
+        if active and not curr_mode.startswith("curve"):
+            self._on_track_mode("curve_ge_440")
+        elif not active and curr_mode.startswith("curve"):
+            self._on_track_mode("straight")
 
     def _on_track_mode(self, mode):
         norm = set_track_mode(self.cfg, mode)
