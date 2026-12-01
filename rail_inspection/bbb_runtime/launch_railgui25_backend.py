@@ -469,6 +469,14 @@ class SharedMemorySensorThread(gui_app.SensorThread):
             self._bridge.reset_display_reference()
 
     def laser_read_raw(self):
+        shm_raw = Path("/dev/shm/rail_adc_raw")
+        try:
+            if shm_raw.exists() and (time.time() - shm_raw.stat().st_mtime) < 5.0:
+                raw = int(shm_raw.read_text(encoding="ascii").strip())
+                if 0 <= raw <= int(LASER_ADC_MAX_RAW):
+                    return raw
+        except (OSError, ValueError):
+            pass
         adc_path = os.environ.get("RAIL_ADC_PATH", "/sys/bus/iio/devices/iio:device0/in_voltage0_raw")
         try:
             raw = int(Path(adc_path).read_text(encoding="ascii").strip())

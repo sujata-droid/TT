@@ -674,10 +674,102 @@ static void gauge_init(void) {
     }
 }
 
+static int g_iio_buf_fd = -1;
+static int g_iio_buf_failed = 0;
+static int g_iio_last_raw = -1;
+
+static int write_sysfs_str(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -1;
+    ssize_t len = (ssize_t)strlen(val);
+    ssize_t wr = write(fd, val, (size_t)len);
+    close(fd);
+    return (wr == len) ? 0 : -1;
+}
+
+static void gauge_iio_buf_open(void) {
+    write_sysfs_str("/sys/bus/iio/devices/iio:device0/buffer/enable", "0");
+    if (write_sysfs_str("/sys/bus/iio/devices/iio:device0/scan_elements/in_voltage0_en", "1") != 0 ||
+        write_sysfs_str("/sys/bus/iio/devices/iio:device0/buffer/length", "16") != 0 ||
+        write_sysfs_str("/sys/bus/iio/devices/iio:device0/buffer/enable", "1") != 0) {
+        g_iio_buf_failed = 1;
+        fprintf(stderr, "[GAUGE] IIO buffer setup failed; falling back to sysfs\n");
+        return;
+    }
+    int fd = open("/dev/iio:device0", O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+        write_sysfs_str("/sys/bus/iio/devices/iio:device0/buffer/enable", "0");
+        g_iio_buf_failed = 1;
+        fprintf(stderr, "[GAUGE] cannot open /dev/iio:device0: %s\n", strerror(errno));
+        return;
+    }
+    g_iio_buf_fd = fd;
+    printf("[GAUGE] IIO continuous buffered mode active (/dev/iio:device0)\n");
+}
+
+static void publish_raw_adc_shm(int raw) {
+    int fd = open("/dev/shm/rail_adc_raw.tmp", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    char buf[32];
+    int len = snprintf(buf, sizeof(buf), "%d\n", raw);
+    if (len > 0) {
+        ssize_t unused = write(fd, buf, (size_t)len);
+        (void)unused;
+    }
+    close(fd);
+    rename("/dev/shm/rail_adc_raw.tmp", "/dev/shm/rail_adc_raw");
+}
+
 static int gauge_read_raw(const GaugeADC *gauge, int *raw_out) {
     FILE *fp;
     int raw;
     if (!gauge || !raw_out) return -1;
+
+    if (g_iio_buf_fd < 0 && !g_iio_buf_failed && strcmp(gauge->path, ADC_PATH_DEFAULT) == 0) {
+        gauge_iio_buf_open();
+    }
+
+    if (g_iio_buf_fd >= 0) {
+        uint16_t buf[64];
+        int got = 0;
+        int latest = g_iio_last_raw;
+        for (int pass = 0; pass < 4; pass++) {
+            ssize_t n = read(g_iio_buf_fd, buf, sizeof(buf));
+            if (n >= 2) {
+                ssize_t samples = n / 2;
+                latest = (int)(buf[samples - 1] & 0x0FFF);
+                got = 1;
+            } else {
+                break;
+            }
+        }
+        if (!got) {
+            struct pollfd pfd;
+            pfd.fd = g_iio_buf_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
+                ssize_t n = read(g_iio_buf_fd, buf, sizeof(buf));
+                if (n >= 2) {
+                    ssize_t samples = n / 2;
+                    latest = (int)(buf[samples - 1] & 0x0FFF);
+                    got = 1;
+                }
+            }
+        }
+        if (got) {
+            g_iio_last_raw = latest;
+            publish_raw_adc_shm(latest);
+            *raw_out = latest;
+            return 0;
+        }
+        if (g_iio_last_raw >= 0) {
+            *raw_out = g_iio_last_raw;
+            return 0;
+        }
+        return -1;
+    }
+
     fp = fopen(gauge->path, "r");
     if (!fp) return -1;
     if (fscanf(fp, "%d", &raw) != 1) {
@@ -685,6 +777,7 @@ static int gauge_read_raw(const GaugeADC *gauge, int *raw_out) {
         return -1;
     }
     fclose(fp);
+    publish_raw_adc_shm(raw);
     *raw_out = raw;
     return 0;
 }
