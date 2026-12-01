@@ -9,7 +9,7 @@
   "calibration_password": "Patil@123",
   "encoder": {
     "scale": 0.19634954084936207,
-    "factor": 1.123596,
+    "factor": 1.029044,
     "calibrated": true
   },
   "adc": {
@@ -30,10 +30,10 @@
     "_note": "Curved-track CANT correction: Actual=scale×cross+offset. From field tests 10.2-110mm ref (Trolley 2)."
   },
   "gauge_cal": {
-    "scale": 1.171522,
-    "offset": -290.646915,
+    "scale": 1.151656,
+    "offset": -257.537175,
     "calibrated": true,
-    "_note": "Track Gauge linear correction: Actual=scale×gauge+offset. From field tests 1670.0-1685.7mm ref."
+    "_note": "Track Gauge linear correction: Actual=scale×gauge+offset. From field tests 1670.0-1685.7mm ref (Trolley 2)."
   },
   "gnss": {
     "ref_ch": 0.0,
