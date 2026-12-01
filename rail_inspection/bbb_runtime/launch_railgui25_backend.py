@@ -1722,6 +1722,11 @@ class RuntimeLaserCalibrationPanel(gui_app.QWidget):
         self.saved.emit("adc", self._cfg["adc"])
 
     def _refresh_readout(self):
+        # Avoid polling /sys/bus/iio/.../in_voltage0_raw while the calibration tab
+        # is hidden; concurrent sysfs ADC reads with sensor_service can deadlock
+        # the AM335x tiadc driver in am335x_tsc_se_set_once().
+        if not self.isVisible():
+            return
         try:
             result = self._sensor.laser_gauge_readout()
         except Exception as exc:
