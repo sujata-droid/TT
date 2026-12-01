@@ -245,7 +245,7 @@ _DEF = {
     "server":    "8.8.8.8",
     "lte_iface": "usb2",
     "calibration_password": "Patil@123",
-    "encoder":   {"scale": _ENCODER_SCALE_MM_PER_COUNT, "factor": 1.029044, "calibrated": True},
+    "encoder":   {"scale": _ENCODER_SCALE_MM_PER_COUNT, "factor": 1.025966, "calibrated": True},
     "adc":       {"zero": 2048,  "mpc": 0.0684, "factor": 1.0, "calibrated": False},
     "incl":      {"offset": 7.7428, "factor": 0.9913, "calibrated": True},
     # Curved-track CANT correction: Actual = scale × calibrated_cross + offset

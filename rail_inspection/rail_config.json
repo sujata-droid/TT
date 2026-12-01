@@ -9,7 +9,7 @@
   "calibration_password": "Patil@123",
   "encoder": {
     "scale": 0.19634954084936207,
-    "factor": 1.029044,
+    "factor": 1.025966,
     "calibrated": true
   },
   "adc": {
