@@ -194,6 +194,14 @@ pkill -f 'tools/daly_bms.py' 2>/dev/null || true
 pkill -f 'tools/display_power_manager.py' 2>/dev/null || true
 # Ensure DPMS and screen blanking are completely disabled on X11 display
 export DISPLAY=:0
+if [ -z "${XAUTHORITY:-}" ]; then
+    for _auth in /tmp/serverauth.* /home/debian/.Xauthority; do
+        if [ -f "$_auth" ]; then
+            export XAUTHORITY="$_auth"
+            break
+        fi
+    done
+fi
 xset -dpms 2>/dev/null || true
 xset s off 2>/dev/null || true
 xset s noblank 2>/dev/null || true

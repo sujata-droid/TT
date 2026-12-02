@@ -5470,8 +5470,8 @@ class TrackApp(QWidget):
         self.sensor.motion.connect(self._on_motion)
         self.sensor.start()
 
-        # Default screen timeout to 0 (disabled) so display stays ON continuously during track inspection
-        self._screen_timeout_s = float(self.cfg.get("screen_timeout_s", 0))
+        # Display sleep is permanently disabled: screen stays ON whenever power is ON.
+        self._screen_timeout_s = 0.0
         self._last_motion_time  = time.time()
         self._last_interaction_time = time.time()
         self._last_wake_tap_time = 0.0
@@ -5724,47 +5724,12 @@ class TrackApp(QWidget):
             self._wake_screen()
 
     def _check_screen_timeout(self):
-        if getattr(self, "_screen_off", False):
-            return
-        timeout_s = float(getattr(self, "_screen_timeout_s", 0))
-        # 0 or negative means screen sleep is disabled (always ON during track operation)
-        if timeout_s <= 0:
-            return
-
-        # NEVER sleep while survey is active (recording or trolley in use on track)
-        if getattr(self.sensor, "active", False):
-            self._last_interaction_time = time.time()
-            self._last_motion_time = time.time()
-            return
-
-        now = time.time()
-        idle_motion_s = now - self._last_motion_time
-        idle_user_s = now - self._last_interaction_time
-
-        # If trolley moved recently (within 60s), stay awake
-        if idle_motion_s < 60.0:
-            return
-
-        # Only sleep if BOTH trolley is stationary AND no user interaction for timeout_s
-        if idle_motion_s >= timeout_s and idle_user_s >= timeout_s:
-            self._blank_screen()
+        # Display sleep is disabled: always keep display awake while powered on.
+        return
 
     def _blank_screen(self):
-        if getattr(self, "_screen_off", False):
-            return
-        self._screen_off = True
-        self._blank.setGeometry(self.rect())
-        self._blank.raise_()
-        self._blank.show()
-        # Trigger hardware HDMI DPMS sleep to turn off backlight
-        try:
-            import glob, subprocess
-            auths = glob.glob("/tmp/serverauth.*")
-            auth = auths[0] if auths else "/home/debian/.Xauthority"
-            subprocess.run(["sudo", "env", "DISPLAY=:0", f"XAUTHORITY={auth}", "xset", "dpms", "force", "off"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+        # Disabled: display should never blank or enter DPMS sleep while powered on.
+        return
         print("[POWER] Idle timeout reached -> Screen OFF (Display sleeping to save battery)", flush=True)
 
     def _wake_screen(self, _event=None):
