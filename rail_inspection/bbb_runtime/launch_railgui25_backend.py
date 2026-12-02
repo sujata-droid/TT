@@ -762,19 +762,8 @@ class BufferedCSVLogger(gui_app.CSVLogger):
         except (ValueError, TypeError):
             curr_dist = 0.0
 
-        step = max(0.25, getattr(self, "sampling_distance_m", 0.25))
-        # Distance-gated logging per RDSO FRS Clause 3.14:
-        # Sample 1 is logged at survey start. Subsequent samples require
-        # distance to advance by at least step - 0.005 m.
-        if self._last_logged_dist is not None:
-            delta = abs(curr_dist - self._last_logged_dist)
-            if delta < (step - 0.005):
-                return
-            num_steps = max(1, int(round(delta / step)))
-            direction = 1.0 if curr_dist >= self._last_logged_dist else -1.0
-            self._last_logged_dist += direction * num_steps * step
-        else:
-            self._last_logged_dist = curr_dist
+        # Dump every incoming sample with instantaneous (unaveraged) sensor values.
+        self._last_logged_dist = curr_dist
 
         track_app = getattr(self, "_track_app", None)
         if track_app is not None:
@@ -782,11 +771,11 @@ class BufferedCSVLogger(gui_app.CSVLogger):
                 _apply_station_reference(track_app)
             except Exception:
                 pass
-        cross = d.get("cross", 0)
-        twist = d.get("twist", 0)
-        gauge_num = float(d.get("gauge", 0.0))
-        cross_num = float(cross)
-        twist_num = float(twist)
+        gauge_num = round(float(d.get("raw_gauge_mm", d.get("gauge", 0.0))), 2)
+        cross_num = round(float(d.get("raw_cross_mm", d.get("cross", 0.0))), 2)
+        twist_num = round(float(d.get("raw_twist_mm_m", d.get("twist", 0.0))), 2)
+        cross = cross_num
+        twist = twist_num
         cfg_obj = self._track_app.cfg if hasattr(self, "_track_app") and self._track_app else None
         row = {
             "Sample No": self.count + 1,

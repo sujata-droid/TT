@@ -1589,24 +1589,13 @@ class CSVLogger:
         except (ValueError, TypeError):
             curr_dist = 0.0
 
-        step = max(0.25, getattr(self, "sampling_distance_m", 0.25))
-        # Distance-gated logging per RDSO FRS Clause 3.14:
-        # Sample 1 is logged at survey start. Subsequent samples require
-        # distance to advance by at least step - 0.005 m.
-        if self._last_logged_dist is not None:
-            delta = abs(curr_dist - self._last_logged_dist)
-            if delta < (step - 0.005):
-                return
-            num_steps = max(1, int(round(delta / step)))
-            direction = 1.0 if curr_dist >= self._last_logged_dist else -1.0
-            self._last_logged_dist += direction * num_steps * step
-        else:
-            self._last_logged_dist = curr_dist
+        # Dump every incoming sample with instantaneous (unaveraged) sensor values.
+        self._last_logged_dist = curr_dist
 
-        cross = d.get("cross", 0)
+        cross = round(float(d.get("raw_cross_mm", d.get("cross", 0))), 2)
         station_no = self._station_values.get("Station No", self._station)
-        gauge_val = d.get("gauge", "")
-        twist_val = d.get("twist", 0)
+        gauge_val = round(float(d.get("raw_gauge_mm", d.get("gauge", 0))), 2)
+        twist_val = round(float(d.get("raw_twist_mm_m", d.get("twist", 0))), 2)
         row = {
             "Sample No": self.count + 1,
             "Date & Time": datetime.now().strftime("%d-%m-%Y %H:%M:%S"),
