@@ -727,59 +727,6 @@ static int gauge_read_raw(const GaugeADC *gauge, int *raw_out) {
     int raw;
     if (!gauge || !raw_out) return -1;
 
-    if (g_iio_buf_fd < 0 && !g_iio_buf_failed && strcmp(gauge->path, ADC_PATH_DEFAULT) == 0) {
-        gauge_iio_buf_open();
-    }
-
-    if (g_iio_buf_fd >= 0) {
-        uint16_t buf[64];
-        int got = 0;
-        int latest = g_iio_last_raw;
-        for (int pass = 0; pass < 4; pass++) {
-            ssize_t n = read(g_iio_buf_fd, buf, sizeof(buf));
-            if (n >= 2) {
-                ssize_t samples = n / 2;
-                latest = (int)(buf[samples - 1] & 0x0FFF);
-                got = 1;
-            } else {
-                break;
-            }
-        }
-        if (!got) {
-            struct pollfd pfd;
-            pfd.fd = g_iio_buf_fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
-                ssize_t n = read(g_iio_buf_fd, buf, sizeof(buf));
-                if (n >= 2) {
-                    ssize_t samples = n / 2;
-                    latest = (int)(buf[samples - 1] & 0x0FFF);
-                    got = 1;
-                }
-            }
-        }
-        if (got) {
-            g_iio_last_raw = latest;
-            g_iio_stale_count = 0;
-            publish_raw_adc_shm(latest);
-            *raw_out = latest;
-            return 0;
-        }
-        g_iio_stale_count++;
-        if (g_iio_stale_count >= 5) {
-            close(g_iio_buf_fd);
-            g_iio_buf_fd = -1;
-            g_iio_stale_count = 0;
-            gauge_iio_buf_open();
-        }
-        if (g_iio_last_raw >= 0) {
-            *raw_out = g_iio_last_raw;
-            return 0;
-        }
-        return -1;
-    }
-
     fp = fopen(gauge->path, "r");
     if (!fp) return -1;
     if (fscanf(fp, "%d", &raw) != 1) {
