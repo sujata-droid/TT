@@ -677,6 +677,7 @@ static void gauge_init(void) {
 static int g_iio_buf_fd = -1;
 static int g_iio_buf_failed = 0;
 static int g_iio_last_raw = -1;
+static int g_iio_stale_count = 0;
 
 static int write_sysfs_str(const char *path, const char *val) {
     int fd = open(path, O_WRONLY);
@@ -690,7 +691,8 @@ static int write_sysfs_str(const char *path, const char *val) {
 static void gauge_iio_buf_open(void) {
     write_sysfs_str("/sys/bus/iio/devices/iio:device0/buffer/enable", "0");
     if (write_sysfs_str("/sys/bus/iio/devices/iio:device0/scan_elements/in_voltage0_en", "1") != 0 ||
-        write_sysfs_str("/sys/bus/iio/devices/iio:device0/buffer/length", "16") != 0 ||
+        write_sysfs_str("/sys/bus/iio/devices/iio:device0/buffer/length", "256") != 0 ||
+        write_sysfs_str("/sys/bus/iio/devices/iio:device0/buffer/watermark", "1") != 0 ||
         write_sysfs_str("/sys/bus/iio/devices/iio:device0/buffer/enable", "1") != 0) {
         g_iio_buf_failed = 1;
         fprintf(stderr, "[GAUGE] IIO buffer setup failed; falling back to sysfs\n");
@@ -759,9 +761,17 @@ static int gauge_read_raw(const GaugeADC *gauge, int *raw_out) {
         }
         if (got) {
             g_iio_last_raw = latest;
+            g_iio_stale_count = 0;
             publish_raw_adc_shm(latest);
             *raw_out = latest;
             return 0;
+        }
+        g_iio_stale_count++;
+        if (g_iio_stale_count >= 5) {
+            close(g_iio_buf_fd);
+            g_iio_buf_fd = -1;
+            g_iio_stale_count = 0;
+            gauge_iio_buf_open();
         }
         if (g_iio_last_raw >= 0) {
             *raw_out = g_iio_last_raw;
