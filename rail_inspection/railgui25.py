@@ -2955,7 +2955,12 @@ class MetricCard(QFrame):
         self.setObjectName("Card")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-        # Omit QGraphicsDropShadowEffect: 16 px CPU blur saturates single-core BBB under software rendering.
+        from PyQt5.QtWidgets import QGraphicsDropShadowEffect
+        fx = QGraphicsDropShadowEffect(self)
+        fx.setBlurRadius(16)
+        fx.setOffset(0, 4)
+        fx.setColor(QColor(0, 0, 0, 20))
+        self.setGraphicsEffect(fx)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 6)
