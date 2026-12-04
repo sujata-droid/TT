@@ -3101,7 +3101,7 @@ class MetricCard(QFrame):
 
     def _apply_val_style(self, color, font_size=56):
         self._val.setStyleSheet(
-            "color:#000000; background:transparent; border:none;"
+            f"color:{color}; background:transparent; border:none;"
             f" font-family:'Inter','DM Sans','Liberation Sans',sans-serif;"
             f" font-size:{font_size}pt; font-weight:700; letter-spacing:-1.5px;")
 
@@ -3131,7 +3131,8 @@ class MetricCard(QFrame):
             self._apply_badge("NOMINAL", self.color)
             alert_txt = ""
         font_size = self._font_size_for_text(txt)
-        self._apply_val_style("#000000", font_size=font_size)
+        # The numeric reading follows the state colour; its unit stays black.
+        self._apply_val_style(RED if state == "alarm" else self.color, font_size=font_size)
         self._apply_unit_style()
         self._alert.setText(alert_txt)
         self.setStyleSheet(bg)

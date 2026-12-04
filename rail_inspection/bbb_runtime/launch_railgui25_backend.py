@@ -1287,9 +1287,8 @@ def optimized_metric_refresh(self, val):
     if getattr(self, "_last_visual_state", None) != visual_key:
         _, color, badge, bg, alert = state
         self._apply_badge(badge, color)
-        # Only the state treatment changes colour. Measurements and units
-        # remain black in both NOMINAL and ALERT states.
-        self._apply_val_style("#000000", font_size=font_size)
+        # Numeric readings follow the state colour. Unit labels remain black.
+        self._apply_val_style(color, font_size=font_size)
         self._apply_unit_style()
         self._alert.setText(alert)
         self.setStyleSheet(bg)
