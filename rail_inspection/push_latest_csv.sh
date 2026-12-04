@@ -34,6 +34,7 @@ if not rows:
     raise SystemExit("CSV has no rows")
 
 station_no = ""
+station_code = ""
 for row in rows:
     station_no = (
         row.get("Station No")
@@ -43,6 +44,12 @@ for row in rows:
         or row.get("station")
         or ""
     ).strip()
+    station_code = (
+        row.get("Station Code")
+        or row.get("station_code")
+        or row.get("stationCode")
+        or ""
+    ).strip()
     if station_no:
         break
 
@@ -50,7 +57,14 @@ if station_no:
     for row in rows:
         row.setdefault("Station No", station_no)
         row.setdefault("station_no", station_no)
-        row.setdefault("stationCode", station_no)
+        # Keep the two data-entry fields independent.  Older cloud code
+        # prefers stationCode when writing the Excel Station Code column.
+        row["stationCode"] = (
+            row.get("Station Code")
+            or row.get("station_code")
+            or station_code
+            or ""
+        ).strip()
         # Legacy files may contain the full data-entry summary here. The
         # cloud database accepts a short reference while the dedicated CSV
         # columns retain the complete station and feature information.
@@ -60,8 +74,8 @@ if station_no:
 payload = json.dumps({
     "filename": os.path.basename(csv_path),
     "station_no": station_no,
-    "stationCode": station_no,
-    "station_code": station_no,
+    "stationCode": station_code,
+    "station_code": station_code,
     "station": station_no,
     "data": rows,
 }).encode("utf-8")

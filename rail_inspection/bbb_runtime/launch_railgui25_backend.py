@@ -199,6 +199,7 @@ def _build_payload(csv_path: str):
     with open(csv_path, newline="") as handle:
         rows = list(gui_app.csv.DictReader(handle))
     station_no = ""
+    station_code = ""
     for row in rows:
         station_no = (
             row.get("Station No")
@@ -208,18 +209,32 @@ def _build_payload(csv_path: str):
             or row.get("station")
             or ""
         ).strip()
+        station_code = (
+            row.get("Station Code")
+            or row.get("station_code")
+            or row.get("stationCode")
+            or ""
+        ).strip()
         if station_no:
             break
     if station_no:
         for row in rows:
             row.setdefault("Station No", station_no)
             row.setdefault("station_no", station_no)
-            row.setdefault("stationCode", station_no)
+            # The cloud API accepts camelCase aliases, but its old exporter
+            # gives this alias precedence.  It must therefore carry the
+            # dedicated Station Code, never the Station No.
+            row["stationCode"] = (
+                row.get("Station Code")
+                or row.get("station_code")
+                or station_code
+                or ""
+            ).strip()
     body = json.dumps({
         "filename": os.path.basename(csv_path),
         "station_no": station_no,
-        "stationCode": station_no,
-        "station_code": station_no,
+        "stationCode": station_code,
+        "station_code": station_code,
         "station": station_no,
         "data": rows,
     }, separators=(",", ":")).encode("utf-8")
