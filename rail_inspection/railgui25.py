@@ -3079,7 +3079,7 @@ class MetricCard(QFrame):
     def _apply_unit_style(self):
         self._unit.setStyleSheet(
             "QLabel#UnitLbl {"
-            " color: #8A94A6;"
+            " color: #000000;"
             " background: transparent;"
             " border: none;"
             " font-family: 'Courier New', monospace;"
@@ -3101,7 +3101,7 @@ class MetricCard(QFrame):
 
     def _apply_val_style(self, color, font_size=56):
         self._val.setStyleSheet(
-            f"color:{color}; background:transparent; border:none;"
+            "color:#000000; background:transparent; border:none;"
             f" font-family:'Inter','DM Sans','Liberation Sans',sans-serif;"
             f" font-size:{font_size}pt; font-weight:700; letter-spacing:-1.5px;")
 
@@ -3116,25 +3116,22 @@ class MetricCard(QFrame):
             state = "nominal"
         self._val.setText(txt)
         if state == "alarm":
-            vc  = RED
             bg  = (f"QFrame#Card{{background:#FFEBEE; border:1px solid #DDE3EA;"
                    f" border-left:4px solid {RED}; border-radius:10px;}}")
-            self._apply_badge("ALARM", RED)
-            alert_txt = "⚠  ALARM"
+            self._apply_badge("ALERT", RED)
+            alert_txt = "⚠  ALERT"
         elif state == "warn":
-            vc  = WARN
             bg  = (f"QFrame#Card{{background:#FFF3E0; border:1px solid #DDE3EA;"
                    f" border-left:4px solid {WARN}; border-radius:10px;}}")
             self._apply_badge("MONITOR", WARN)
             alert_txt = "△  WARN"
         else:
-            vc  = self.color
             bg  = (f"QFrame#Card{{background:#FFFFFF; border:1px solid #DDE3EA;"
                    f" border-left:4px solid {self.color}; border-radius:10px;}}")
             self._apply_badge("NOMINAL", self.color)
             alert_txt = ""
         font_size = self._font_size_for_text(txt)
-        self._apply_val_style(vc, font_size=font_size)
+        self._apply_val_style("#000000", font_size=font_size)
         self._apply_unit_style()
         self._alert.setText(alert_txt)
         self.setStyleSheet(bg)
@@ -5196,9 +5193,11 @@ class CSVViewerPage(QWidget):
 # ═════════════════════════════════════════════════════════════════════════════
 _METRICS = [
     ("gauge", "Track Gauge",  "mm",   NEON),
-    ("cross", "Cross Level",  "mm",   CYAN),
-    ("twist", "Twist",        "mm/m", AMBER),
-    ("dist",  "Distance",     "m",    MAGI),
+    # All metric cards use green for a nominal state; an out-of-limit
+    # measurement changes the status treatment to red.
+    ("cross", "Cross Level",  "mm",   NEON),
+    ("twist", "Twist",        "mm/m", NEON),
+    ("dist",  "Distance",     "m",    NEON),
 ]
 
 
@@ -5282,14 +5281,6 @@ class DashboardPage(QWidget):
         self._cal_btn.setStyleSheet(self._ss_action(AMBER))
         self._cal_btn.clicked.connect(self.sig_cal)
 
-        self._station_no = QLabel("STN NO: --")
-        self._station_no.setFixedSize(95, 40)
-        self._station_no.setAlignment(Qt.AlignCenter)
-        self._station_no.setStyleSheet(
-            f"background:{CYAN_LT}; border:1px solid {CYAN}; border-radius:6px;"
-            f" color:{CYAN}; font-family:'Roboto Mono','Courier New',monospace;"
-            " font-size:9pt; font-weight:bold;")
-
         self._stat = QLabel("○  IDLE  0 pts")
         self._stat.setStyleSheet(
             "color:#8A94A6; font-family:'Roboto Mono','Courier New',monospace;"
@@ -5304,7 +5295,6 @@ class DashboardPage(QWidget):
         bot.addWidget(self._cal_btn)
         bot.addSpacing(6)
         bot.addWidget(self._stat)
-        bot.addWidget(self._station_no)
         bot.addStretch()
 
         lay.addWidget(bot_w)
@@ -5424,7 +5414,9 @@ class DashboardPage(QWidget):
             f" font-size:10pt; font-weight:500; letter-spacing:0.5px;")
 
     def set_station_no(self, station_no):
-        self._station_no.setText(f"STN NO: {station_no or '--'}")
+        # Station data remains in Data Entry and the survey CSV, but is not
+        # displayed on the live dashboard.
+        return
 
     def set_track_mode(self, mode):
         if hasattr(self, "_track_selector"):

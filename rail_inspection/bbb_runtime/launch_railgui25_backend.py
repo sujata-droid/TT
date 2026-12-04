@@ -1276,18 +1276,20 @@ def optimized_metric_refresh(self, val):
         level = "nominal"
 
     if level == "alarm":
-        state = ("alarm", gui_app.RED, "ALARM", "QFrame#Card{background:#FFEBEE; border:1px solid #DDE3EA; border-left:4px solid " + gui_app.RED + "; border-radius:10px;}", "⚠  ALARM")
+        state = ("alarm", gui_app.RED, "ALERT", "QFrame#Card{background:#FFEBEE; border:1px solid #DDE3EA; border-left:4px solid " + gui_app.RED + "; border-radius:10px;}", "⚠  ALERT")
     elif level == "warn":
         state = ("warn", gui_app.WARN, "MONITOR", "QFrame#Card{background:#FFF3E0; border:1px solid #DDE3EA; border-left:4px solid " + gui_app.WARN + "; border-radius:10px;}", "△  WARN")
     else:
-        state = ("nominal", self.color, "NOMINAL", "QFrame#Card{background:#FFFFFF; border:1px solid #DDE3EA; border-left:4px solid " + self.color + "; border-radius:10px;}", "")
+        state = ("nominal", gui_app.NEON, "NOMINAL", "QFrame#Card{background:#FFFFFF; border:1px solid #DDE3EA; border-left:4px solid " + gui_app.NEON + "; border-radius:10px;}", "")
 
     font_size = gui_app.MetricCard._font_size_for_text(display)
     visual_key = (state, font_size)
     if getattr(self, "_last_visual_state", None) != visual_key:
         _, color, badge, bg, alert = state
         self._apply_badge(badge, color)
-        self._apply_val_style(color, font_size=font_size)
+        # Only the state treatment changes colour. Measurements and units
+        # remain black in both NOMINAL and ALERT states.
+        self._apply_val_style("#000000", font_size=font_size)
         self._apply_unit_style()
         self._alert.setText(alert)
         self.setStyleSheet(bg)
