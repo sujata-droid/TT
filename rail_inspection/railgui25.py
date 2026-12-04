@@ -2576,16 +2576,16 @@ class TopBar(QWidget):
             bat_text_col = QColor("#94A3B8")
             txt_str = self._bat_txt or "--%"
         elif self._bat_charging:
-            bat_col = QColor("#00E5FF")
-            bat_text_col = QColor("#00E5FF")
+            bat_col = QColor("#42A5F5")
+            bat_text_col = QColor("#42A5F5")
             txt_str = f"⚡ {bat_pct}%"
         elif self._bat_fault or bat_pct <= 20:
             bat_col = QColor("#FF3B30")
             bat_text_col = QColor("#FF3B30")
             txt_str = f"{bat_pct}%"
         else:
-            bat_col = QColor("#00E676")
-            bat_text_col = QColor("#00E676")
+            bat_col = QColor("#42A5F5")
+            bat_text_col = QColor("#42A5F5")
             txt_str = f"{bat_pct}%"
 
         # Horizontal Battery Icon Dimensions
@@ -2944,6 +2944,7 @@ class MetricCard(QFrame):
         self.setObjectName("Card")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
+        # Visual elevation for the four dashboard metric cards.
         from PyQt5.QtWidgets import QGraphicsDropShadowEffect
         fx = QGraphicsDropShadowEffect(self)
         fx.setBlurRadius(16)
@@ -3065,10 +3066,11 @@ class MetricCard(QFrame):
 
     @staticmethod
     def _font_size_for_text(txt):
+        """Keep live metric values inside the 1024x768 dashboard cards."""
         n = len(str(txt))
-        if n >= 10:
-            return 40
         if n >= 8:
+            return 40
+        if n >= 6:
             return 48
         return 56
 

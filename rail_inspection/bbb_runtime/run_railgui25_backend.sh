@@ -192,6 +192,9 @@ fi
 echo "[6/8] Starting Daly BMS battery monitor"
 pkill -f 'tools/daly_bms.py' 2>/dev/null || true
 pkill -f 'tools/display_power_manager.py' 2>/dev/null || true
+# Temporarily disabled by default while the BMS UART/display interference is
+# investigated.  Set RAIL_BMS_ENABLED=1 to restore BMS polling.
+export RAIL_BMS_ENABLED="${RAIL_BMS_ENABLED:-0}"
 # Ensure DPMS and screen blanking are completely disabled on X11 display
 export DISPLAY=:0
 if [ -z "${XAUTHORITY:-}" ]; then
@@ -205,9 +208,11 @@ fi
 xset -dpms 2>/dev/null || true
 xset s off 2>/dev/null || true
 xset s noblank 2>/dev/null || true
-if [ -f "$ROOT_DIR/tools/daly_bms.py" ]; then
+if [ "$RAIL_BMS_ENABLED" = "1" ] && [ -f "$ROOT_DIR/tools/daly_bms.py" ]; then
     python3 "$ROOT_DIR/tools/daly_bms.py" --daemon >"$LOG_DIR/daly_bms.log" 2>&1 &
     echo "Daly BMS monitor started in background"
+else
+    echo "Daly BMS monitor disabled (RAIL_BMS_ENABLED=$RAIL_BMS_ENABLED)"
 fi
 echo
 
