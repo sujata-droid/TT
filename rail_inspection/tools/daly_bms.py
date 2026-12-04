@@ -703,7 +703,13 @@ class DalyBMS:
         }
 
     def read_status(self) -> Dict[str, Any]:
-        """Query full Daly 0x90..0x98 dataset when connected over direct UART."""
+        """Read only Daly command 0x90 for the dashboard SOC indicator.
+
+        The live dashboard needs SOC, pack voltage, and current only.  Avoid
+        querying 0x91-0x98 and their multi-frame replies on the single-core
+        BBB; that excess UART traffic adds CPU load and can aggravate noise on
+        an already sensitive battery UART connection.
+        """
         r90 = self.query(0x90)
         if not r90:
             return {"connected": False, "port": self.port}
@@ -712,6 +718,16 @@ class DalyBMS:
         current_a = (((r90[8] << 8) | r90[9]) - 30000) * 0.1
         soc_pct = ((r90[10] << 8) | r90[11]) * 0.1
 
+        return build_battery_status(
+            pack_voltage_v=pack_v,
+            current_a=current_a,
+            soc_pct=soc_pct,
+            port=self.port,
+            source="daly_uart_0x90",
+        )
+
+        # Retained below only as reference for a future on-demand diagnostics
+        # function; this background monitor intentionally does not run it.
         r91 = self.query(0x91)
         max_cell_mv = ((r91[4] << 8) | r91[5]) if r91 else 0
         max_cell_num = r91[6] if r91 else 0
@@ -1034,7 +1050,7 @@ def _probe_pico_text_on_uart(candidates: Sequence[Tuple[str, str]], baudrate: in
 
 
 def run_daemon(
-    poll_interval: float = 5.0,
+    poll_interval: float = 60.0,
     port: Optional[str] = None,
     pico_baud: int = PICO_BAUD,
     daly_baud: int = DALY_BAUD,
@@ -1055,6 +1071,10 @@ def run_daemon(
 
     last_csv_ts = 0.0
     last_scan_log_ts = 0.0
+    # Do not rewrite the disconnected-status JSON on every failed poll.  A
+    # rewritten file makes the GUI re-apply its battery state even though
+    # nothing changed (for example when the BMS cable is unplugged).
+    last_disconnected_reason: Optional[Tuple[str, Optional[str]]] = None
 
     try:
         while True:
@@ -1087,6 +1107,7 @@ def run_daemon(
                 bms.port = detected_port
                 status = bms.read_status()
                 if status.get("connected"):
+                    last_disconnected_reason = None
                     misses = 0
                     print(f"[BMS-UART] Connected direct Daly BMS on {detected_port} at {daly_baud} baud", flush=True)
                     while misses < 3:
@@ -1111,6 +1132,18 @@ def run_daemon(
                     print(f"[BMS-UART] Lost response on {detected_port}; re-scanning...", flush=True)
                     continue
                 bms.close()
+
+                # An explicit UART5 battery connection must never make this
+                # daemon probe unrelated UARTs.  Back off until the next
+                # scheduled battery read instead of repeatedly scanning.
+                if port:
+                    reason = f"No Daly BMS response on {detected_port}"
+                    status_key = (reason, detected_port)
+                    if last_disconnected_reason != status_key:
+                        write_disconnected_status(reason, port=detected_port)
+                        last_disconnected_reason = status_key
+                    time.sleep(max(10.0, float(poll_interval)))
+                    continue
 
             # Check whether a Pico UART DATA,... stream is wired onto a hardware UART (e.g. /dev/ttyS5)
             uart_pico = _probe_pico_text_on_uart(candidates, baudrate=pico_baud, listen_s=2.0)
@@ -1171,7 +1204,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Daly BMS Pico USB / UART Reader & Logger")
     parser.add_argument("--port", help="Serial port (e.g. /dev/ttyACM0, COM4, /dev/ttyUSB0, /dev/ttyS5)")
     parser.add_argument("--daemon", action="store_true", help="Run background monitor daemon")
-    parser.add_argument("--interval", type=float, default=5.0, help="Direct UART polling interval (s)")
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=60.0,
+        help="Direct UART polling interval in seconds (default: 60)",
+    )
     parser.add_argument("--pico-baud", type=int, default=PICO_BAUD, help="Pico USB serial baud (default 115200)")
     parser.add_argument("--baud", type=int, default=DALY_BAUD, help="Direct Daly UART baud (default 9600)")
     parser.add_argument("--log-dir", default=None, help="Directory for DALY_BMS_*.csv logs")

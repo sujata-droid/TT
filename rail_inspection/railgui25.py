@@ -261,8 +261,8 @@ _DEF = {
         "gauge_min_mm": 1670.0,
         "gauge_max_mm": 1682.0,
         "gauge_mm": 6.0,
-        "crosslevel_mm": None,
-        "twist_mm_per_m": 1.0,
+        "crosslevel_mm": 5.0,
+        "twist_mm_per_m": 3.0,
         "distance_m": None,
     },
 }
@@ -318,7 +318,8 @@ TRACK_GAUGE_MODES = {
     "curve_lt_440": {
         "label": "Curve R<440m (up to +20 mm)",
         "short": "CURVE <440m (+20)",
-        "min_tol": -6.0,
+        # The supplied Broad Gauge table specifies only an upper limit here.
+        "min_tol": None,
         "max_tol": 20.0,
     },
 }
@@ -343,9 +344,10 @@ def gauge_limits_for_mode(cfg=None, mode=None):
     mode_key = normalize_track_mode(mode if mode is not None else limits.get("track_mode", "straight"))
     nominal = float(limits.get("nominal_gauge_mm") or NOMINAL_GAUGE_MM)
     spec = TRACK_GAUGE_MODES[mode_key]
-    min_tol = float(spec["min_tol"])
+    min_tol = None if spec["min_tol"] is None else float(spec["min_tol"])
     max_tol = float(spec["max_tol"])
-    return mode_key, nominal, min_tol, max_tol, nominal + min_tol, nominal + max_tol
+    min_abs = None if min_tol is None else nominal + min_tol
+    return mode_key, nominal, min_tol, max_tol, min_abs, nominal + max_tol
 
 
 def set_track_mode(cfg, mode):
@@ -358,8 +360,9 @@ def set_track_mode(cfg, mode):
     limits["gauge_max_mm"] = max_abs
     limits["gauge_mm"] = max_tol
     if limits.get("crosslevel_mm") is None:
-        limits["crosslevel_mm"] = None  # No crosslevel limit (Indian Railway BG)
-    limits["twist_mm_per_m"] = 1.0  # 1 mm/m straight track (Indian Railway BG)
+        limits["crosslevel_mm"] = 5.0
+    if limits.get("twist_mm_per_m") is None:
+        limits["twist_mm_per_m"] = 3.0
     limits["distance_m"] = None
     if "sync_runtime_thresholds" in globals():
         sync_runtime_thresholds(cfg)
@@ -379,8 +382,8 @@ def permissible_limits(cfg=None):
         "GaugeMaxTol": max_tol,
         "NominalGaugeMM": nominal,
         "TrackMode": mode_key,
-        "Crosslevel": None,  # No crosslevel limit (Indian Railway BG)
-        "Twist": limits.get("twist_mm_per_m", 1.0),  # 1 mm/m straight track
+        "Crosslevel": 5.0 if limits.get("crosslevel_mm") is None else float(limits["crosslevel_mm"]),
+        "Twist": 3.0 if limits.get("twist_mm_per_m") is None else float(limits["twist_mm_per_m"]),
     }
 
 
@@ -394,15 +397,15 @@ def exceeds_permissible(field, value, cfg=None):
     if norm in ("gauge", "trackgauge", "trackgaugemm", "gaugemm"):
         _m, _nom, min_tol, max_tol, min_abs, max_abs = gauge_limits_for_mode(active_cfg)
         if abs(num) > 1000.0:
-            return num < min_abs or num > max_abs
-        return num < min_tol or num > max_tol
+            return (min_abs is not None and num < min_abs) or num > max_abs
+        return (min_tol is not None and num < min_tol) or num > max_tol
     if norm in ("crosslevel", "crosslevelmm", "cross", "crossover", "crosslvl", "absolutetilt"):
-        # Indian Railway BG standard: no crosslevel permissible limit
-        return False
+        cross_val = active_cfg.get("permissible_limits", {}).get("crosslevel_mm")
+        cross_limit = 5.0 if cross_val is None else float(cross_val)
+        return abs(num) >= cross_limit
     if norm in ("twist", "twistmmm", "twistmmperm", "cumulativetilt"):
-        # Indian Railway BG standard: 1 mm/m for straight track
         twist_val = active_cfg.get("permissible_limits", {}).get("twist_mm_per_m")
-        twist_limit = 1.0 if twist_val is None else float(twist_val)
+        twist_limit = 3.0 if twist_val is None else float(twist_val)
         return abs(num) >= twist_limit
     if norm in ("distance", "dist", "distm"):
         return num < 0.0
@@ -410,7 +413,7 @@ def exceeds_permissible(field, value, cfg=None):
 
 
 def get_parameter_status(field, value, cfg=None):
-    """Return 'Normal' or 'Error (<value>)' for a given parameter."""
+    """Return Normal or the amount by which a value is outside its limit."""
     norm = re.sub(r"[^a-z]", "", str(field).lower())
     if value is None or str(value).strip() == "":
         return "Normal"
@@ -420,14 +423,25 @@ def get_parameter_status(field, value, cfg=None):
         return "Normal"
     if exceeds_permissible(norm, num, cfg=cfg):
         if norm in ("gauge", "trackgauge", "trackgaugemm", "gaugemm"):
-            fmt_val = f"{num:.1f}" if abs(num - round(num)) >= 0.05 else f"{num:.0f}"
-            return f"Error ({fmt_val} mm)"
+            active_cfg = cfg if cfg is not None else load_cfg()
+            _m, _nom, min_tol, max_tol, min_abs, max_abs = gauge_limits_for_mode(active_cfg)
+            low_limit, high_limit = (min_abs, max_abs) if abs(num) > 1000.0 else (min_tol, max_tol)
+            if low_limit is not None and num < low_limit:
+                return f"Error (Below by {low_limit - num:.2f} mm)"
+            return f"Error (Exceeds by {num - high_limit:.2f} mm)"
         if norm in ("crosslevel", "crosslevelmm", "cross", "crossover", "crosslvl", "absolutetilt"):
-            fmt_val = f"{num:+.1f}" if abs(num - round(num)) >= 0.05 else f"{num:+.0f}"
-            return f"Error ({fmt_val} mm)"
+            active_cfg = cfg if cfg is not None else load_cfg()
+            cross_val = active_cfg.get("permissible_limits", {}).get("crosslevel_mm")
+            limit = 5.0 if cross_val is None else float(cross_val)
+            return f"Error (Exceeds by {abs(num) - limit:.2f} mm)"
         if norm in ("twist", "twistmmm", "twistmmperm", "cumulativetilt"):
-            return f"Error ({num:.1f} mm/m)"
-        return f"Error ({num:.1f})"
+            active_cfg = cfg if cfg is not None else load_cfg()
+            limit = active_cfg.get("permissible_limits", {}).get("twist_mm_per_m")
+            limit = 3.0 if limit is None else float(limit)
+            return f"Error (Exceeds by {abs(num) - limit:.2f} mm/m)"
+        if norm in ("distance", "dist", "distm"):
+            return f"Error (Below by {-num:.2f} m)"
+        return "Error"
     return "Normal"
 
 
@@ -1556,7 +1570,7 @@ class CSVLogger:
         self._last_logged_dist = None
         self._ref_type       = ""
         self._ref_value      = ""
-        self._station        = "BLE"
+        self._station        = ""
         self._station_values = {}
 
     def set_reference(self, ref_type, ref_value):
@@ -1564,7 +1578,7 @@ class CSVLogger:
         self._ref_value = ref_value
 
     def set_station(self, station_name):
-        self._station = station_name.strip() if station_name else "UNKNOWN"
+        self._station = station_name.strip() if station_name else ""
 
     def start(self, directory, hl_sec=30, sampling_distance_m=None):
         if sampling_distance_m is not None:
@@ -1593,7 +1607,10 @@ class CSVLogger:
         self._last_logged_dist = curr_dist
 
         cross = round(float(d.get("raw_cross_mm", d.get("cross", 0))), 2)
+        # These are independent Data Entry fields.  Never substitute the
+        # station number into the station-code column.
         station_no = self._station_values.get("Station No", self._station)
+        station_code = self._station_values.get("Station Code", "")
         gauge_val = round(float(d.get("raw_gauge_mm", d.get("gauge", 0))), 2)
         twist_val = round(float(d.get("raw_twist_mm_m", d.get("twist", 0))), 2)
         row = {
@@ -1602,7 +1619,7 @@ class CSVLogger:
             "Name": "",
             "Designation": "",
             "Station No": station_no,
-            "Station Code": self._station_values.get("Station Code", station_no),
+            "Station Code": station_code,
             "Chainage": d.get("dist", 0),
             "Loop/Line Siding": "",
             "Turn-out No": "",
@@ -1621,12 +1638,12 @@ class CSVLogger:
             "Switch Expansion Joint (SEJ)": "",
             "Latitude": d.get("lat", 0),
             "Longitude": d.get("lon", 0),
-            "Distance": d.get("dist", 0),
-            "Gauge": gauge_val,
+            "Distance": f"{float(d.get('dist', 0.0)):.2f}",
+            "Gauge": f"{gauge_val:.2f}",
             "Gauge Status": get_parameter_status("Gauge", gauge_val),
-            "Crosslevel": cross,
+            "Crosslevel": f"{cross:.2f}",
             "Crosslevel Status": get_parameter_status("Crosslevel", cross),
-            "Twist": twist_val,
+            "Twist": f"{twist_val:.2f}",
             "Twist Status": get_parameter_status("Twist", twist_val),
         }
         self._rows.append((time.time(), row))
@@ -2496,6 +2513,7 @@ class TopBar(QWidget):
         self._bat_fault   = False
         self._bat_unix_ts = None
         self._bat_is_mock = False
+        self._bat_retain = False
         self._bat_json_mtime = None
         self._bat_pct_mtime = None
         self._battery_hit_rect = QRect()
@@ -2678,11 +2696,14 @@ class TopBar(QWidget):
             self._bat_fault = False
             self._bat_unix_ts = None
             self._bat_is_mock = False
+            self._bat_retain = False
             return
 
         self._bat_unix_ts = info.get("unix_ts")
         self._bat_is_mock = bool(info.get("mock"))
-        if not self._bat_is_mock and isinstance(self._bat_unix_ts, (int, float)):
+        self._bat_retain = bool(info.get("retain"))
+        if (not self._bat_is_mock and not info.get("retain")
+                and isinstance(self._bat_unix_ts, (int, float))):
             if (time.time() - float(self._bat_unix_ts)) > _BATTERY_STALE_SECONDS:
                 self._bat_pct = None
                 self._bat_txt = "--%"
@@ -2741,6 +2762,7 @@ class TopBar(QWidget):
                 elif (
                     self._bat_pct is not None
                     and not self._bat_is_mock
+                    and not self._bat_retain
                     and isinstance(self._bat_unix_ts, (int, float))
                     and (time.time() - float(self._bat_unix_ts)) > _BATTERY_STALE_SECONDS
                 ):
@@ -2895,7 +2917,9 @@ def sync_runtime_thresholds(cfg=None):
     mode_key, nominal, min_tol, max_tol, min_abs, max_abs = gauge_limits_for_mode(active_cfg)
     limits = active_cfg.get("permissible_limits", {})
     cross_val = limits.get("crosslevel_mm")
-    cross_limit = 200.0 if cross_val is None else float(cross_val)
+    cross_limit = 5.0 if cross_val is None else float(cross_val)
+    twist_val = limits.get("twist_mm_per_m")
+    twist_limit = 3.0 if twist_val is None else float(twist_val)
     _GAUGE_BAND.update({
         "mode": mode_key,
         "nominal": nominal,
@@ -2905,9 +2929,9 @@ def sync_runtime_thresholds(cfg=None):
         "max_abs": max_abs,
     })
     _THRESH.update({
-        "gauge": (None, max_tol),
+        "gauge": (min_tol, max_tol),
         "cross": (None, cross_limit),
-        "twist": (None, None),
+        "twist": (None, twist_limit),
         "dist":  (None, None),
     })
 
@@ -2916,15 +2940,20 @@ def metric_alarm_state(key, fval):
     """Return ('alarm'|'warn'|'nominal') for live MetricCard values."""
     if key == "gauge":
         if abs(fval) > 1000.0:
-            alarmed = (fval < _GAUGE_BAND["min_abs"] or fval > _GAUGE_BAND["max_abs"])
+            alarmed = ((_GAUGE_BAND["min_abs"] is not None and fval < _GAUGE_BAND["min_abs"])
+                       or fval > _GAUGE_BAND["max_abs"])
         else:
-            alarmed = (fval < _GAUGE_BAND["min_tol"] or fval > _GAUGE_BAND["max_tol"])
+            alarmed = ((_GAUGE_BAND["min_tol"] is not None and fval < _GAUGE_BAND["min_tol"])
+                       or fval > _GAUGE_BAND["max_tol"])
         return "alarm" if alarmed else "nominal"
-    if key in ("twist", "dist"):
+    if key == "twist":
+        _warn, alarm = _THRESH.get("twist", (None, 3.0))
+        return "alarm" if alarm is not None and abs(fval) >= float(alarm) else "nominal"
+    if key == "dist":
         return "nominal"
     if key == "cross":
         _warn, alarm = _THRESH.get("cross", (None, 200.0))
-        if alarm is not None and abs(fval) > float(alarm):
+        if alarm is not None and abs(fval) >= float(alarm):
             return "alarm"
         return "nominal"
     warn, alarm = _THRESH.get(key, (None, None))
@@ -2944,13 +2973,9 @@ class MetricCard(QFrame):
         self.setObjectName("Card")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-        # Visual elevation for the four dashboard metric cards.
-        from PyQt5.QtWidgets import QGraphicsDropShadowEffect
-        fx = QGraphicsDropShadowEffect(self)
-        fx.setBlurRadius(16)
-        fx.setOffset(0, 4)
-        fx.setColor(QColor(0, 0, 0, 20))
-        self.setGraphicsEffect(fx)
+        # Do not use QGraphicsDropShadowEffect on the BBB.  Qt is rendered in
+        # software there, so blurred shadows are costly during live updates.
+        # The CSS border below keeps the cards visually separated.
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 6)
@@ -3426,7 +3451,7 @@ class TrackModeSelector(QWidget):
             lay.setContentsMargins(0, 0, 0, 0)
             lay.setSpacing(6)
             lay.addWidget(_lbl(
-                "Track Geometry Mode (Nominal Gauge 1676 mm | Crosslevel ±200 mm):",
+                "Track Geometry Mode (Nominal Gauge 1676 mm | Crosslevel limit from config):",
                 "#4A5568", 10, True))
             row = QHBoxLayout()
             row.setSpacing(8)
@@ -3487,14 +3512,16 @@ class TrackModeSelector(QWidget):
                     f"QPushButton:pressed{{background:#EEF3F8;}}"
                 )
         spec = TRACK_GAUGE_MODES[norm]
-        lo_mm = int(round(NOMINAL_GAUGE_MM + spec["min_tol"]))
+        lo_mm = None if spec["min_tol"] is None else int(round(NOMINAL_GAUGE_MM + spec["min_tol"]))
         hi_mm = int(round(NOMINAL_GAUGE_MM + spec["max_tol"]))
+        range_text = f"up to {hi_mm} mm" if lo_mm is None else f"{lo_mm}-{hi_mm} mm"
+        tolerance_text = f"up to {spec['max_tol']:+.0f} mm" if spec["min_tol"] is None else f"{spec['min_tol']:+.0f}/{spec['max_tol']:+.0f} mm"
         if self._compact:
-            self._summary.setText(f"GAUGE {lo_mm}-{hi_mm} mm | CL ±200")
+            self._summary.setText(f"GAUGE {range_text} | CL limit from config")
         else:
             self._summary.setText(
-                f"Active Limit: Gauge {lo_mm}-{hi_mm} mm ({spec['min_tol']:+.0f}/{spec['max_tol']:+.0f} mm)"
-                f"  |  Crosslevel: ±200 mm  |  Twist & Distance: No limit"
+                f"Active Limit: Gauge {range_text} ({tolerance_text})"
+                f"  |  Crosslevel & Twist limits: configured values"
             )
         if emit_signal and changed:
             self.mode_changed.emit(norm)
@@ -5537,7 +5564,9 @@ class TrackApp(QWidget):
         self._storage_alert_tier = 0
         self._storage_dialog_open = False
         self._storage_timer = QTimer(self)
-        self._storage_timer.setInterval(60_000)
+        # Storage cannot change materially in one minute.  Keep this
+        # housekeeping work away from the once-per-minute BMS update path.
+        self._storage_timer.setInterval(300_000)
         self._storage_timer.timeout.connect(self._check_storage_usage)
         self._storage_timer.start()
 
@@ -5685,7 +5714,7 @@ class TrackApp(QWidget):
         self.sensor.active = running
         if running:
             self.logger.set_reference("", "")
-            self.logger.set_station("BLE")
+            self.logger.set_station("")
             self.sensor.reset()
             self.history = {k: [] for k in self.history}
             self.logger.start(self.cfg["csv_dir"], self.cfg.get("hl_sec", 30),

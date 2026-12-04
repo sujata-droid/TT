@@ -33,7 +33,9 @@ from backend_bridge import SharedMemoryBridge, compute_inclination_factor, forma
 _BASE_LOAD_CFG = gui_app.load_cfg
 
 CSV_FLUSH_ROWS = 5
-UI_REFRESH_MS = 100
+# Draw live dashboard values at 5 Hz.  Sensor acquisition and CSV logging run
+# independently, so reducing paint frequency does not lose sensor samples.
+UI_REFRESH_MS = 200
 DEFAULT_CLOUD_ROOT = "http://20.8.1.15:5173/api/survey"
 CLOUD_RETRIES = 3
 CLOUD_UPLOAD_TIMEOUT_SECS = 300
@@ -730,13 +732,6 @@ class BufferedCSVLogger(gui_app.CSVLogger):
         safe_ts = gui_app.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         filename = f"BLE_{safe_ts}.csv"
         station_values = dict(getattr(self, "_station_values", {}) or {})
-        if not station_values.get("Station No"):
-            station_values["Station No"] = "BLE"
-            station_values["Station Code"] = "BLE"
-        if not station_values.get("Name"):
-            station_values["Name"] = "Operator"
-        if not station_values.get("Designation"):
-            station_values["Designation"] = "Inspector"
         ref_type = getattr(self, "_ref_type", "")
         ref_value = getattr(self, "_ref_value", "")
         self.path = os.path.join(directory, filename)
@@ -803,11 +798,11 @@ class BufferedCSVLogger(gui_app.CSVLogger):
             "Latitude": f"{float(d.get('lat', 0.0)):.5f}",
             "Longitude": f"{float(d.get('lon', 0.0)):.5f}",
             "Distance": f"{float(d.get('dist', 0.0)):.2f}",
-            "Gauge": f"{gauge_num:.0f}",
+            "Gauge": f"{gauge_num:.2f}",
             "Gauge Status": gui_app.get_parameter_status("Gauge", gauge_num, cfg=cfg_obj),
-            "Crosslevel": f"{cross_num:.0f}",
+            "Crosslevel": f"{cross_num:.2f}",
             "Crosslevel Status": gui_app.get_parameter_status("Crosslevel", cross_num, cfg=cfg_obj),
-            "Twist": f"{twist_num:.0f}",
+            "Twist": f"{twist_num:.2f}",
             "Twist Status": gui_app.get_parameter_status("Twist", twist_num, cfg=cfg_obj),
         }
         self._rows.append((time.time(), row))
@@ -1331,6 +1326,11 @@ def _extract_station_reference(entry_page):
 
 
 def _entry_values_from_track_app(track_app):
+    # A new recording must use the values presently shown in Data Entry.
+    # Do not let an older saved snapshot override a blank/new form.
+    if hasattr(track_app, "entry"):
+        return _extract_station_reference(track_app.entry)
+
     saved_values = dict(getattr(track_app, "_runtime_saved_entry_values", {}) or {})
     if saved_values:
         values = {k: str(v).strip() for k, v in saved_values.items()}
@@ -1345,18 +1345,20 @@ def _entry_values_from_track_app(track_app):
             ref_type = "Chainage"
             ref_value = values.get("Chainage", "")
         return ref_type, ref_value, values
-    if hasattr(track_app, "entry"):
-        return _extract_station_reference(track_app.entry)
     return "", "", {}
 
 
 def _apply_station_reference(track_app):
     ref_type, ref_value, values = _entry_values_from_track_app(track_app)
     track_app.logger.set_reference(ref_type, ref_value)
-    track_app.logger._station_values = values
+    # Preserve Station No and Station Code as distinct saved Data Entry
+    # fields; they must never be derived from one another in survey CSVs.
+    track_app.logger._station_values = {
+        key: str(value).strip() for key, value in values.items()
+    }
     station_no = values.get("Station No", "").strip()
     station_code = values.get("Station Code", "").strip()
-    track_app.logger.set_station(station_no or station_code or "BLE")
+    track_app.logger.set_station(station_no or station_code)
     if hasattr(track_app, "dash"):
         track_app.dash.set_station_no(station_no)
 
@@ -1374,6 +1376,21 @@ def _runtime_save_entry(self):
         gui_app.QTimer.singleShot(1800, lambda: self._runtime_save_btn.setText("SAVE DATA ENTRY"))
     if hasattr(app, "topbar"):
         app.topbar.push_error("")
+
+
+def _clear_data_entry_after_recording(track_app):
+    """Require fresh Data Entry values for every new survey recording."""
+    track_app._runtime_saved_entry_values = {}
+    entry = getattr(track_app, "entry", None)
+    if entry is None:
+        return
+    for panel_name in ("_station_params", "_feature_panel"):
+        panel = getattr(entry, panel_name, None)
+        for field in getattr(panel, "_fields", {}).values():
+            try:
+                field.set_value("")
+            except Exception:
+                pass
 
 
 def _runtime_tune_station_params(data_entry_page):
@@ -2114,16 +2131,10 @@ def optimized_on_toggle(self, running):
         if hasattr(self.dash, "_smpl_btn"):
             self.dash._smpl_btn.setEnabled(False)
             self.dash._smpl_btn.setToolTip("Sampling interval cannot be changed during measurement (RDSO Cl. 3.14)")
-        # Do not create a survey whose identifying/operator fields are all
-        # empty.  USB export is a byte-for-byte copy of this local CSV, so
-        # blocking this case keeps USB and cloud survey records consistent.
+        # Data-entry values are optional, but must never be replaced with
+        # invented defaults.  A saved UI value is used; otherwise its CSV
+        # cell stays blank.
         _apply_station_reference(self)
-        entry_values = dict(getattr(self.logger, "_station_values", {}) or {})
-        if not any(str(value).strip() for value in entry_values.values()):
-            default_entry = {"Station No": "BLE", "Station Code": "BLE", "Name": "Operator", "Designation": "Inspector"}
-            self.logger._station_values = default_entry
-            self._runtime_saved_entry_values = default_entry
-            _apply_station_reference(self)
         if False:
             self.sensor.active = False
             gui_app.QMessageBox.warning(
@@ -2133,7 +2144,7 @@ def optimized_on_toggle(self, running):
             )
             return
         self.logger.set_reference("", "")
-        self.logger.set_station("BLE")
+        self.logger.set_station("")
         self.sensor.reset()
         self.history = {k: [] for k in self.history}
         self.logger.start(self.cfg["csv_dir"], self.cfg.get("hl_sec", 30),
@@ -2173,6 +2184,7 @@ def optimized_on_toggle(self, running):
             self.csv_viewer.load_latest()
         _offer_usb_export(self, saved_path)
         _push_csv_to_cloud(self, saved_path, wait=False)
+        _clear_data_entry_after_recording(self)
 
 
 def runtime_close_event(self, event):

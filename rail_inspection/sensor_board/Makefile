@@ -13,6 +13,7 @@ LDFLAGS = -lpthread -lrt -lm
 SRCS    = src/sensor_service.c src/scl3300.c
 OBJS    = $(SRCS:.c=.o)
 TARGET  = sensor_service
+BMS_TARGET = bms_service
 
 # PRU toolchain (TI Code Generation Tools)
 CLPRU   = clpru
@@ -33,11 +34,15 @@ PRU1_CMD = $(PRU_DIR)/am335x_pru1.cmd
 
 .PHONY: all pru pru1 clean install install-pru1
 
-all: $(TARGET)
+all: $(TARGET) $(BMS_TARGET)
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 	@echo "Built: $(TARGET)"
+
+$(BMS_TARGET): src/bms_service.c
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+	@echo "Built: $(BMS_TARGET)"
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -65,7 +70,7 @@ $(PRU1_OUT): $(PRU1_OBJ) $(PRU1_CMD)
 	@echo "PRU1 firmware: $(PRU1_OUT)"
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(PRU_OBJ) $(PRU_OUT) $(PRU1_OBJ) $(PRU1_OUT)
+	rm -f $(OBJS) $(TARGET) $(BMS_TARGET) $(PRU_OBJ) $(PRU_OUT) $(PRU1_OBJ) $(PRU1_OUT)
 	@echo "Cleaned."
 
 # Install PRU0 firmware to /lib/firmware and restart PRU0

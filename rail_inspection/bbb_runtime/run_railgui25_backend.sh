@@ -78,6 +78,7 @@ cleanup() {
         wait "$SENSOR_PID" 2>/dev/null || true
     fi
     pkill -f 'tools/daly_bms.py' 2>/dev/null || true
+    $SUDO pkill -x bms_service 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -189,12 +190,14 @@ if [ "$MODE" = "diag-only" ]; then
     exit 0
 fi
 
-echo "[6/8] Starting Daly BMS battery monitor"
+echo "[6/8] Starting native Daly BMS SOC service"
 pkill -f 'tools/daly_bms.py' 2>/dev/null || true
+$SUDO pkill -x bms_service 2>/dev/null || true
 pkill -f 'tools/display_power_manager.py' 2>/dev/null || true
-# Temporarily disabled by default while the BMS UART/display interference is
-# investigated.  Set RAIL_BMS_ENABLED=1 to restore BMS polling.
-export RAIL_BMS_ENABLED="${RAIL_BMS_ENABLED:-0}"
+# Native service reads the full Daly command set (0x90 through 0x98) at low
+# priority. It publishes the UI SOC status only when that value changes.
+export RAIL_BMS_ENABLED="${RAIL_BMS_ENABLED:-1}"
+export RAIL_BMS_PORT="${RAIL_BMS_PORT:-/dev/ttyS2}"
 # Ensure DPMS and screen blanking are completely disabled on X11 display
 export DISPLAY=:0
 if [ -z "${XAUTHORITY:-}" ]; then
@@ -208,11 +211,17 @@ fi
 xset -dpms 2>/dev/null || true
 xset s off 2>/dev/null || true
 xset s noblank 2>/dev/null || true
-if [ "$RAIL_BMS_ENABLED" = "1" ] && [ -f "$ROOT_DIR/tools/daly_bms.py" ]; then
-    python3 "$ROOT_DIR/tools/daly_bms.py" --daemon >"$LOG_DIR/daly_bms.log" 2>&1 &
-    echo "Daly BMS monitor started in background"
+# BMS is on the otherwise-free UART2: P9_21=TXD and P9_22=RXD.
+if command -v config-pin >/dev/null 2>&1; then
+    $SUDO config-pin P9_21 uart || true
+    $SUDO config-pin P9_22 uart || true
+fi
+if [ "$RAIL_BMS_ENABLED" = "1" ] && [ -x "$ROOT_DIR/sensor_board/bms_service" ]; then
+    "$ROOT_DIR/sensor_board/bms_service" --port "$RAIL_BMS_PORT" --interval 5 >"$LOG_DIR/daly_bms.log" 2>&1 &
+    BMS_PID=$!
+    echo "Native Daly BMS SOC service started: port=$RAIL_BMS_PORT interval=5s"
 else
-    echo "Daly BMS monitor disabled (RAIL_BMS_ENABLED=$RAIL_BMS_ENABLED)"
+    echo "Native Daly BMS service disabled or unavailable (RAIL_BMS_ENABLED=$RAIL_BMS_ENABLED)"
 fi
 echo
 

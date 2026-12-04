@@ -110,7 +110,7 @@ def _excel_col(index):
 TRACK_GAUGE_MODES = {
     "straight": (-6.0, 6.0),
     "curve_ge_440": (-6.0, 15.0),
-    "curve_lt_440": (-6.0, 20.0),
+    "curve_lt_440": (None, 20.0),
 }
 
 
@@ -121,7 +121,8 @@ def _gauge_limits(limits_cfg=None):
         mode = "straight"
     nominal = float(cfg.get("nominal_gauge_mm") or 1676.0)
     min_tol, max_tol = TRACK_GAUGE_MODES[mode]
-    return min_tol, max_tol, nominal + min_tol, nominal + max_tol
+    min_abs = None if min_tol is None else nominal + min_tol
+    return min_tol, max_tol, min_abs, nominal + max_tol
 
 
 def _is_sensor_out_of_limit(header_name, value, limits_cfg=None):
@@ -138,24 +139,23 @@ def _is_sensor_out_of_limit(header_name, value, limits_cfg=None):
 
     norm = re.sub(r"[^a-z]", "", str(header_name).lower())
     cfg = limits_cfg or {}
-    # No crosslevel limit per Indian Railway BG standards
-    # Twist: 1 mm/m for straight track (Indian Railway BG standard)
-
     # 1. Track Gauge: nominal 1676 mm, mode-dependent permissible tolerance
     if norm in ("gauge", "trackgauge", "trackgaugemm", "gaugemm"):
         min_tol, max_tol, min_abs, max_abs = _gauge_limits(cfg)
         if abs(num) > 1000.0:
-            return num < min_abs or num > max_abs
-        return num < min_tol or num > max_tol
+            return (min_abs is not None and num < min_abs) or num > max_abs
+        return (min_tol is not None and num < min_tol) or num > max_tol
 
-    # 2. Cross Level: no permissible limit (Indian Railway BG standard)
+    # 2. Cross Level: configurable, 5 mm default
     if norm in ("crosslevel", "crosslevelmm", "cross", "crossover", "crosslvl", "absolutetilt"):
-        return False
+        cross_val = cfg.get("crosslevel_mm")
+        cross_limit = 5.0 if cross_val is None else float(cross_val)
+        return abs(num) >= cross_limit
 
-    # 3. Twist: 1 mm/m straight track limit (Indian Railway BG standard)
+    # 3. Twist: configurable, 3 mm/m default
     if norm in ("twist", "twistmmm", "twistmmperm", "cumulativetilt"):
-        twist_val = cfg.get("twist_mm_per_m", 1.0)
-        twist_limit = 1.0 if twist_val is None else float(twist_val)
+        twist_val = cfg.get("twist_mm_per_m", 3.0)
+        twist_limit = 3.0 if twist_val is None else float(twist_val)
         return abs(num) >= twist_limit
 
     # 4. Distance: negative check
@@ -166,7 +166,7 @@ def _is_sensor_out_of_limit(header_name, value, limits_cfg=None):
 
 
 def _get_parameter_status_str(header_name, value, limits_cfg=None):
-    """Return 'Normal' or 'Error (<value>)' for a single parameter."""
+    """Return Normal or the amount by which a value is outside its limit."""
     norm = re.sub(r"[^a-z]", "", str(header_name).lower())
     if value is None or str(value).strip() == "":
         return "Normal"
@@ -176,14 +176,24 @@ def _get_parameter_status_str(header_name, value, limits_cfg=None):
         return "Normal"
     if _is_sensor_out_of_limit(norm, num, limits_cfg):
         if norm in ("gauge", "trackgauge", "trackgaugemm", "gaugemm"):
-            fmt_val = f"{num:.1f}" if abs(num - round(num)) >= 0.05 else f"{num:.0f}"
-            return f"Error ({fmt_val} mm)"
+            min_tol, max_tol, min_abs, max_abs = _gauge_limits(limits_cfg)
+            low_limit, high_limit = (min_abs, max_abs) if abs(num) > 1000.0 else (min_tol, max_tol)
+            if low_limit is not None and num < low_limit:
+                return f"Error (Below by {low_limit - num:.2f} mm)"
+            return f"Error (Exceeds by {num - high_limit:.2f} mm)"
         if norm in ("crosslevel", "crosslevelmm", "cross", "crossover", "crosslvl", "absolutetilt"):
-            fmt_val = f"{num:+.1f}" if abs(num - round(num)) >= 0.05 else f"{num:+.0f}"
-            return f"Error ({fmt_val} mm)"
+            cfg = limits_cfg or {}
+            cross_val = cfg.get("crosslevel_mm")
+            limit = 5.0 if cross_val is None else float(cross_val)
+            return f"Error (Exceeds by {abs(num) - limit:.2f} mm)"
         if norm in ("twist", "twistmmm", "twistmmperm", "cumulativetilt"):
-            return f"Error ({num:.1f} mm/m)"
-        return f"Error ({num:.1f})"
+            cfg = limits_cfg or {}
+            limit = cfg.get("twist_mm_per_m", 3.0)
+            limit = 3.0 if limit is None else float(limit)
+            return f"Error (Exceeds by {abs(num) - limit:.2f} mm/m)"
+        if norm in ("distance", "dist", "distm"):
+            return f"Error (Below by {-num:.2f} m)"
+        return "Error"
     return "Normal"
 
 
@@ -434,17 +444,27 @@ def _ensure_csv_status_columns(raw_csv_bytes, limits_cfg=None):
             new_headers.append("Twist Status")
 
     cfg = limits_cfg or {}
+
+    def _format_two_decimals(value):
+        """Keep measurement values visually consistent in CSV and Excel."""
+        try:
+            return f"{float(str(value).strip()):.2f}"
+        except (TypeError, ValueError):
+            return value
+
     for row in rows:
         row.pop("Status", None)
+        for field in ("Distance", "Gauge", "Crosslevel", "Twist"):
+            if field in row:
+                row[field] = _format_two_decimals(row.get(field, ""))
         gauge_val = row.get("Gauge", "")
         cross_val = row.get("Crosslevel", "")
         twist_val = row.get("Twist", "")
-        if "Gauge Status" not in row or not row.get("Gauge Status"):
-            row["Gauge Status"] = _get_parameter_status_str("Gauge", gauge_val, cfg)
-        if "Crosslevel Status" not in row or not row.get("Crosslevel Status"):
-            row["Crosslevel Status"] = _get_parameter_status_str("Crosslevel", cross_val, cfg)
-        if "Twist Status" not in row or not row.get("Twist Status"):
-            row["Twist Status"] = _get_parameter_status_str("Twist", twist_val, cfg)
+        # Recalculate statuses during export so older CSVs do not retain the
+        # obsolete "Error (raw measurement)" wording.
+        row["Gauge Status"] = _get_parameter_status_str("Gauge", gauge_val, cfg)
+        row["Crosslevel Status"] = _get_parameter_status_str("Crosslevel", cross_val, cfg)
+        row["Twist Status"] = _get_parameter_status_str("Twist", twist_val, cfg)
 
     out_buf = io.StringIO()
     writer = csv.DictWriter(out_buf, fieldnames=new_headers)

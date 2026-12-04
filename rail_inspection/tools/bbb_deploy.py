@@ -175,7 +175,7 @@ def deploy(args):
     client = connect()
     run(client, f"rm -rf {shell_quote(REMOTE_STAGE)} && mkdir -p {shell_quote(REMOTE_STAGE)}", timeout=30)
     upload_project(client, Path(__file__).resolve().parents[1], REMOTE_STAGE)
-    sudo_run(client, "systemctl stop getty@tty1 || true; pkill -9 -x sensor_service || true; pkill -9 -f '[p]ython3 .*daly_bms' || true; pkill -9 -f '[p]ython3 .*main.py' || true; pkill -9 -f '[p]ython3 .*main_ui.py' || true; pkill -9 -f 'launch_railgui25_backend' || true; pkill -9 -f 'railgui25' || true", timeout=30)
+    sudo_run(client, "systemctl stop getty@tty1 || true; pkill -9 -x sensor_service || true; pkill -9 -x bms_service || true; pkill -9 -f '[p]ython3 .*daly_bms' || true; pkill -9 -f '[p]ython3 .*main.py' || true; pkill -9 -f '[p]ython3 .*main_ui.py' || true; pkill -9 -f 'launch_railgui25_backend' || true; pkill -9 -f 'railgui25' || true", timeout=30)
     from datetime import datetime
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     sudo_run(client, f"date -s '{now_str}'", timeout=10)
