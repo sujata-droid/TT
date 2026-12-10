@@ -201,7 +201,22 @@ fail:
     return -1;
 }
 
-int scl3300_read_cross_level(SCL3300 *dev, float *out_mm) {
+int scl3300_cross_level_from_raw(int16_t raw, float measured_track_gauge_mm, float *out_mm) {
+    if (!out_mm || !isfinite(measured_track_gauge_mm) || measured_track_gauge_mm <= 0.0f) {
+        return -1;
+    }
+
+    float acc_g = (float)raw / SCL3300_SENSITIVITY;
+    if (acc_g >  1.0f) acc_g =  1.0f;
+    if (acc_g < -1.0f) acc_g = -1.0f;
+    *out_mm = acc_g * measured_track_gauge_mm;
+    return 0;
+}
+
+int scl3300_read_cross_level(SCL3300 *dev, float measured_track_gauge_mm, float *out_mm) {
+    if (!dev || !out_mm || !isfinite(measured_track_gauge_mm) || measured_track_gauge_mm <= 0.0f) {
+        return -1;
+    }
     if (!dev->initialized || dev->spi_fd < 0) return -1;
     uint32_t rx;
     if (spi_xfer32(dev->spi_fd, dev->cross_axis_cmd, &rx) < 0) {
@@ -229,10 +244,10 @@ int scl3300_read_cross_level(SCL3300 *dev, float *out_mm) {
     }
     dev->healthy = 1;
     int16_t raw = frame_data(rx);
-    float acc_g = (float)raw / SCL3300_SENSITIVITY;
-    if (acc_g >  1.0f) acc_g =  1.0f;
-    if (acc_g < -1.0f) acc_g = -1.0f;
-    float cl = acc_g * GAUGE_MM;
+    float cl;
+    if (scl3300_cross_level_from_raw(raw, measured_track_gauge_mm, &cl) != 0) {
+        return -1;
+    }
     dev->last_cl_mm = cl;
     *out_mm = cl;
     return 0;

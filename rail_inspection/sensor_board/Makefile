@@ -32,9 +32,15 @@ PRU1_OBJ = $(PRU_DIR)/encoder_pru1.obj
 PRU1_OUT = $(PRU_DIR)/encoder_pru1.out
 PRU1_CMD = $(PRU_DIR)/am335x_pru1.cmd
 
-.PHONY: all pru pru1 clean install install-pru1
+.PHONY: all test pru pru1 clean install install-pru1
 
 all: $(TARGET) $(BMS_TARGET)
+
+test: tests/test_scl3300_cross_level
+	./tests/test_scl3300_cross_level
+
+tests/test_scl3300_cross_level: tests/test_scl3300_cross_level.c src/scl3300.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
@@ -70,7 +76,7 @@ $(PRU1_OUT): $(PRU1_OBJ) $(PRU1_CMD)
 	@echo "PRU1 firmware: $(PRU1_OUT)"
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(BMS_TARGET) $(PRU_OBJ) $(PRU_OUT) $(PRU1_OBJ) $(PRU1_OUT)
+	rm -f $(OBJS) $(TARGET) $(BMS_TARGET) tests/test_scl3300_cross_level $(PRU_OBJ) $(PRU_OUT) $(PRU1_OBJ) $(PRU1_OUT)
 	@echo "Cleaned."
 
 # Install PRU0 firmware to /lib/firmware and restart PRU0

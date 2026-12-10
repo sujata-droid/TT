@@ -38,9 +38,8 @@
  *   Sensitivity in Mode 4 = 12000 LSB/g
  *   If tilted by angle theta from horizontal:
  *     ACC_axis_raw = sensitivity_lsb_g * sin(theta)
- *   Cross-level (mm) = gauge_mm * sin(theta)
+ *   Cross-level (mm) = measured_track_gauge_mm * sin(theta)
  *                    = gauge_mm * (ACC_axis_raw / sensitivity_lsb_g)
- *                    = 1676 * (raw / sensitivity_lsb_g)  [for BG rail]
  *   Runtime axis selection:
  *     RAIL_SCL_AXIS=X/Y/Z (default X)
  *
@@ -140,7 +139,8 @@ typedef struct {
 
 /* API */
 int    scl3300_open(SCL3300 *dev);
-int    scl3300_read_cross_level(SCL3300 *dev, float *out_mm);
+int    scl3300_cross_level_from_raw(int16_t raw, float measured_track_gauge_mm, float *out_mm);
+int    scl3300_read_cross_level(SCL3300 *dev, float measured_track_gauge_mm, float *out_mm);
 bool   scl3300_health_check(SCL3300 *dev);
 void   scl3300_close(SCL3300 *dev);
 uint8_t scl3300_crc8(uint8_t b0, uint8_t b1, uint8_t b2);

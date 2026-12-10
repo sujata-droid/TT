@@ -1548,7 +1548,9 @@ int main(void) {
     int enc_ok_init;
     bool first = true;
     float last_cl = 0.0f;
-    float last_gauge_mm = GAUGE_MM;
+    float last_gauge_mm = 0.0f;
+    bool last_gauge_valid = false;
+    bool gauge_error_reported = false;
     uint8_t last_scl_status = 0u;
     int scl_miss_count = 0;
     int hc_cnt = 0;
@@ -1613,10 +1615,31 @@ int main(void) {
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
         ts_add_ns(&next, ACQUISITION_NS);
 
+        if (++gauge_read_cnt >= gauge_read_div) {
+            gauge_read_cnt = 0;
+            if (gauge_read_mm(&g_gauge, &gauge_mm) == 0 &&
+                isfinite(gauge_mm) && gauge_mm > 0.0f) {
+                last_gauge_mm = gauge_mm;
+                last_gauge_valid = true;
+                gauge_error_reported = false;
+            } else {
+                g_gauge.healthy = 0;
+                last_gauge_valid = false;
+                if (!gauge_error_reported) {
+                    fprintf(stderr, "[GAUGE] invalid measured track gauge; cross-level unavailable\n");
+                    gauge_error_reported = true;
+                }
+            }
+        }
+        gauge_mm = last_gauge_mm;
+
         if (g_scl.initialized && (++scl_read_cnt >= scl_read_div)) {
             float tmp;
             scl_read_cnt = 0;
-            if (scl3300_read_cross_level(&g_scl, &tmp) == 0) {
+            if (!last_gauge_valid) {
+                scl_status = 0u;
+                last_scl_status = 0u;
+            } else if (scl3300_read_cross_level(&g_scl, last_gauge_mm, &tmp) == 0) {
                 cl_mm = tmp + cross_offset_mm;
                 last_cl = cl_mm;
                 scl_status = 1u;
@@ -1643,13 +1666,6 @@ int main(void) {
 
         if (encoder_read(&g_enc, &encoder_count, &chainage_m, &encoder_sample_us) == 0) {
             encoder_status = 1u;
-        }
-
-        if (++gauge_read_cnt >= gauge_read_div) {
-            gauge_read_cnt = 0;
-            if (gauge_read_mm(&g_gauge, &gauge_mm) == 0) {
-                last_gauge_mm = gauge_mm;
-            }
         }
 
         cl_mm = filter_cross_level(cl_mm);
@@ -1687,7 +1703,7 @@ int main(void) {
         );
     }
 
-    shm_publish(mono_us(), 0.0, 0.0, 0.0, (double)GAUGE_MM, 0, 0u, 0u);
+    shm_publish(mono_us(), 0.0, 0.0, 0.0, (double)last_gauge_mm, 0, 0u, 0u);
     encoder_close(&g_enc);
     scl3300_close(&g_scl);
     shm_cleanup();
