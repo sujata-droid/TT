@@ -60,6 +60,7 @@ CSV_FIELDS = [
     "Twist",
     "Twist Status",
 ]
+SURVEY_METADATA_FIELDS = CSV_FIELDS[2:22]
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 _schema_lock = threading.Lock()
@@ -298,10 +299,30 @@ def _db_records(station=""):
         with connection.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(query, params)
             records = cursor.fetchall()
+    records = _collapse_repeated_survey_metadata(records)
     for record in records:
         if record.get("recorded_at"):
             record["recorded_at"] = record["recorded_at"].isoformat()
     return records
+
+
+def _collapse_repeated_survey_metadata(records):
+    metadata_keys = tuple(
+        key for key, label in DB_RECORD_FIELDS
+        if label in SURVEY_METADATA_FIELDS
+    )
+    seen_surveys = set()
+    collapsed = []
+    for record in records:
+        row = dict(record)
+        survey_id = row.get("survey_id")
+        if survey_id in seen_surveys:
+            for key in metadata_keys:
+                row[key] = ""
+        else:
+            seen_surveys.add(survey_id)
+        collapsed.append(row)
+    return collapsed
 
 
 @app.after_request
