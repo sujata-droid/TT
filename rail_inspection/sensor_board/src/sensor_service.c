@@ -34,14 +34,14 @@
 
 #define ACQUISITION_HZ       100
 #define ACQUISITION_NS       (1000000000L / ACQUISITION_HZ)
-#define SCL3300_READ_HZ      50
+#define SCL3300_READ_HZ      10
 #define SCL3300_READ_DIV     (ACQUISITION_HZ / SCL3300_READ_HZ)
 #define GAUGE_READ_HZ        10
 #define GAUGE_READ_DIV       (ACQUISITION_HZ / GAUGE_READ_HZ)
 #define TWIST_HISTORY_MAX    200
 #define STATUS_CHECK_SECS    5
-#define SCL_MEDIAN_SAMPLES   15
-#define SCL_LOW_PASS_ALPHA   0.04f
+#define SCL_MEDIAN_SAMPLES   9
+#define SCL_LOW_PASS_ALPHA   0.15f
 /* PCB encoder wiring: P8_15 = gpio1[15] (A), P8_12 = gpio1[12] (B). */
 #define ENCODER_GPIO_CHIP    "/dev/gpiochip1"
 #define ENCODER_GPIO_A_OFFSET 15u
@@ -128,9 +128,7 @@ static float scl_filter_apply(float cross_level_mm) {
 
     if (n >= 5) {
         int mid = n / 2;
-        float sum = 0.0f;
-        for (int i = mid - 2; i <= mid + 2; ++i) sum += sorted[i];
-        cross_level_mm = sum / 5.0f;
+        cross_level_mm = (sorted[mid - 1] + sorted[mid] + sorted[mid + 1]) / 3.0f;
     } else {
         cross_level_mm = sorted[n / 2];
     }
@@ -1671,10 +1669,18 @@ int main(void) {
         }
         gauge_mm = last_gauge_mm;
 
-        if (g_scl.initialized && (++scl_read_cnt >= scl_read_div)) {
+        if (++scl_read_cnt >= scl_read_div) {
             float tmp;
             scl_read_cnt = 0;
-            if (!last_gauge_valid) {
+            if (!g_scl.initialized) {
+                /* Retry SPI reopen every 20 ticks (2 s) if a vibration glitch closed it */
+                if (++scl_miss_count >= 20) {
+                    scl_miss_count = 0;
+                    if (scl3300_open(&g_scl) == 0) {
+                        last_scl_status = g_scl.healthy ? 1u : 0u;
+                    }
+                }
+            } else if (!last_gauge_valid) {
                 scl_status = 0u;
                 last_scl_status = 0u;
             } else if (scl3300_read_cross_level(&g_scl, last_gauge_mm, &tmp) == 0) {
@@ -1694,7 +1700,6 @@ int main(void) {
                     last_scl_status = 0u;
                     fprintf(stderr, "[SCL3300] read stalled; reinitializing SPI link\n");
                     scl3300_close(&g_scl);
-                    scl_filter_reset();
                     if (scl3300_open(&g_scl) == 0) {
                         scl_miss_count = 0;
                         last_scl_status = g_scl.healthy ? 1u : 0u;
