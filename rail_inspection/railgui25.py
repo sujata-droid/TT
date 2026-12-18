@@ -251,13 +251,13 @@ _DEF = {
     "calibration_password": "Patil@123",
     "encoder":   {"scale": _ENCODER_SCALE_MM_PER_COUNT, "factor": 1.025966, "calibrated": True},
     "adc":       {"zero": 2048,  "mpc": 0.0684, "factor": 1.0, "calibrated": False},
-    "incl":      {"offset": -2.3886, "factor": 1.0742, "calibrated": True},
+    "incl":      {"offset": -1.9173, "factor": 1.0742, "calibrated": True},
     # Curved-track CANT correction: Actual = scale × calibrated_cross + offset
     # From field tests (10.2–110.0 mm reference range, Trolley 2).
     "curve_cal": {"scale": 1.066565, "offset": -0.221626, "calibrated": True},
     # Track Gauge linear correction: Actual = scale × measured_gauge + offset
     # From field tests (1670.0–1685.7 mm reference range, Trolley 2).
-    "gauge_cal": {"scale": 1.151656, "offset": -261.777175, "calibrated": True},
+    "gauge_cal": {"scale": 1.151656, "offset": -261.845175, "calibrated": True},
     "gnss":      {"ref_ch": 0.0, "calibrated": False},
     "permissible_limits": {
         "track_mode": "straight",

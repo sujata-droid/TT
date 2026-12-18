@@ -34,7 +34,7 @@ CURVE_CANT_OFFSET = -0.221626  # mm additive offset after scaling
 #   Actual_Gauge = GAUGE_CAL_SCALE × Measured_Gauge + GAUGE_CAL_OFFSET
 # Reduces raw error (+1.1 to +3.9 mm) to ≤ ±0.5 mm on most points.
 GAUGE_CAL_SCALE   = 1.151656
-GAUGE_CAL_OFFSET  = -261.777175
+GAUGE_CAL_OFFSET  = -261.845175
 
 DISPLAY_DECIMALS = 2
 TWIST_DISPLAY_DECIMALS = 2

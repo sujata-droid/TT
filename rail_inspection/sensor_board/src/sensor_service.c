@@ -34,13 +34,14 @@
 
 #define ACQUISITION_HZ       100
 #define ACQUISITION_NS       (1000000000L / ACQUISITION_HZ)
-#define SCL3300_READ_HZ      10
+#define SCL3300_READ_HZ      50
 #define SCL3300_READ_DIV     (ACQUISITION_HZ / SCL3300_READ_HZ)
 #define GAUGE_READ_HZ        10
 #define GAUGE_READ_DIV       (ACQUISITION_HZ / GAUGE_READ_HZ)
 #define TWIST_HISTORY_MAX    200
 #define STATUS_CHECK_SECS    5
-#define CL_FILTER_TAPS       10
+#define SCL_MEDIAN_SAMPLES   15
+#define SCL_LOW_PASS_ALPHA   0.04f
 /* PCB encoder wiring: P8_15 = gpio1[15] (A), P8_12 = gpio1[12] (B). */
 #define ENCODER_GPIO_CHIP    "/dev/gpiochip1"
 #define ENCODER_GPIO_A_OFFSET 15u
@@ -90,6 +91,58 @@ static volatile sig_atomic_t g_run = 1;
 static int g_shm_fd = -1;
 static RailSharedFrame *g_frame = NULL;
 static SCL3300 g_scl;
+
+typedef struct {
+    float samples[SCL_MEDIAN_SAMPLES];
+    int count;
+    int next;
+    float low_pass;
+    bool low_pass_ready;
+} InclinometerFilter;
+
+static InclinometerFilter g_scl_filter;
+
+static void scl_filter_reset(void) {
+    memset(&g_scl_filter, 0, sizeof(g_scl_filter));
+}
+
+/* Reject isolated vibration spikes, then retain the gradual trolley tilt. */
+static float scl_filter_apply(float cross_level_mm) {
+    float sorted[SCL_MEDIAN_SAMPLES];
+    int n;
+
+    g_scl_filter.samples[g_scl_filter.next] = cross_level_mm;
+    g_scl_filter.next = (g_scl_filter.next + 1) % SCL_MEDIAN_SAMPLES;
+    if (g_scl_filter.count < SCL_MEDIAN_SAMPLES) g_scl_filter.count++;
+    n = g_scl_filter.count;
+    for (int i = 0; i < n; ++i) sorted[i] = g_scl_filter.samples[i];
+    for (int i = 1; i < n; ++i) {
+        float value = sorted[i];
+        int j = i - 1;
+        while (j >= 0 && sorted[j] > value) {
+            sorted[j + 1] = sorted[j];
+            --j;
+        }
+        sorted[j + 1] = value;
+    }
+
+    if (n >= 5) {
+        int mid = n / 2;
+        float sum = 0.0f;
+        for (int i = mid - 2; i <= mid + 2; ++i) sum += sorted[i];
+        cross_level_mm = sum / 5.0f;
+    } else {
+        cross_level_mm = sorted[n / 2];
+    }
+    if (!g_scl_filter.low_pass_ready) {
+        g_scl_filter.low_pass = cross_level_mm;
+        g_scl_filter.low_pass_ready = true;
+    } else {
+        g_scl_filter.low_pass += SCL_LOW_PASS_ALPHA *
+            (cross_level_mm - g_scl_filter.low_pass);
+    }
+    return g_scl_filter.low_pass;
+}
 
 #define MAX_LASER_CAL_POINTS 16
 
@@ -251,9 +304,6 @@ typedef struct { float cl_mm; float ch_m; } CLSample;
 static CLSample g_hist[TWIST_HISTORY_MAX];
 static uint32_t g_hist_head = 0;
 static int32_t g_hist_step_idx[TWIST_HISTORY_MAX];
-static float g_cl_hist[CL_FILTER_TAPS];
-static uint32_t g_cl_hist_head = 0;
-static uint32_t g_cl_hist_count = 0;
 static float g_twist_sample_step_m = TWIST_SAMPLE_STEP_DEFAULT;
 static float g_twist_baseline_m = TWIST_BASELINE_DEFAULT;
 static int32_t g_twist_baseline_steps = 0;
@@ -261,20 +311,6 @@ static int g_twist_anchor_valid = 0;
 static int32_t g_twist_anchor_step = 0;
 
 static void on_signal(int s) { (void)s; g_run = 0; }
-
-static float filter_cross_level(float cl_mm) {
-    float sum = 0.0f;
-    uint32_t i;
-
-    g_cl_hist[g_cl_hist_head] = cl_mm;
-    g_cl_hist_head = (g_cl_hist_head + 1u) % CL_FILTER_TAPS;
-    if (g_cl_hist_count < CL_FILTER_TAPS) g_cl_hist_count++;
-
-    for (i = 0; i < g_cl_hist_count; i++) {
-        sum += g_cl_hist[i];
-    }
-    return sum / (float)g_cl_hist_count;
-}
 
 static int run_quiet(const char *cmd) {
     int rc = system(cmd);
@@ -1251,6 +1287,8 @@ static int encoder_open(EncoderPRU *enc) {
         if (chip_fd < 0 || ioctl(chip_fd, GPIO_GET_LINEHANDLE_IOCTL, &a_req) < 0) {
             fprintf(stderr, "[ENC] cannot request P8_15/GPIO1_15 input: %s\n", strerror(errno));
             if (chip_fd >= 0) close(chip_fd);
+
+        
             return -1;
         }
         enc->a_fd = a_req.fd;
@@ -1460,12 +1498,11 @@ static float compute_twist(float cl_mm, float ch_m) {
         if (!found_target) return 0.0f;
         {
             float cl_chord = found_chord ? g_hist[best_chord].cl_mm : cl_mm;
+            float chord_chainage_m = found_chord ? g_hist[best_chord].ch_m : ch_m;
             float dcl = cl_chord - g_hist[best_target].cl_mm;
-            /* Use the fixed project chord length:
-             * twist = (C1 - C2) / L
-             * where L is the selected twist baseline.
-             */
-            return dcl / g_twist_baseline_m;
+            float measured_distance_m = fabsf(chord_chainage_m - g_hist[best_target].ch_m);
+            if (!isfinite(measured_distance_m) || measured_distance_m <= 0.0f) return 0.0f;
+            return dcl / measured_distance_m;
         }
     }
 }
@@ -1590,6 +1627,7 @@ int main(void) {
     printf("[SCL3300] cross_level_offset_mm=%.2f\n", (double)cross_offset_mm);
     printf("[SHM] Publishing latest frame at %s\n", RAIL_SHM_PATH);
 
+    scl_filter_reset();
     scl_ok_init = (scl3300_open(&g_scl) == 0);
     if (!scl_ok_init) {
         fprintf(stderr, "[MAIN] SCL3300 init failed. Running with last-good zeros.\n");
@@ -1640,7 +1678,7 @@ int main(void) {
                 scl_status = 0u;
                 last_scl_status = 0u;
             } else if (scl3300_read_cross_level(&g_scl, last_gauge_mm, &tmp) == 0) {
-                cl_mm = tmp + cross_offset_mm;
+                cl_mm = scl_filter_apply(tmp) + cross_offset_mm;
                 last_cl = cl_mm;
                 scl_status = 1u;
                 last_scl_status = 1u;
@@ -1656,6 +1694,7 @@ int main(void) {
                     last_scl_status = 0u;
                     fprintf(stderr, "[SCL3300] read stalled; reinitializing SPI link\n");
                     scl3300_close(&g_scl);
+                    scl_filter_reset();
                     if (scl3300_open(&g_scl) == 0) {
                         scl_miss_count = 0;
                         last_scl_status = g_scl.healthy ? 1u : 0u;
@@ -1667,8 +1706,6 @@ int main(void) {
         if (encoder_read(&g_enc, &encoder_count, &chainage_m, &encoder_sample_us) == 0) {
             encoder_status = 1u;
         }
-
-        cl_mm = filter_cross_level(cl_mm);
 
         twist = first ? 0.0f : compute_twist(cl_mm, chainage_m);
         first = false;
