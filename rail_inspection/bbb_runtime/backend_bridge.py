@@ -363,7 +363,7 @@ class SharedMemoryBridge:
         self._fd = os.open(SHM_PATH, os.O_RDONLY)
         self._shm = mmap.mmap(self._fd, SHM_STRUCT.size, access=mmap.ACCESS_READ)
 
-    def read_next_frame(self, require_new: bool = True, timeout_s: float = 2.0) -> RawFrame:
+    def read_next_frame(self, require_new: bool = True, timeout_s: float = 5.0) -> RawFrame:
         self._ensure_open()
         deadline = time.time() + timeout_s
         while time.time() < deadline:

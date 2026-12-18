@@ -37,7 +37,9 @@ CSV_FLUSH_ROWS = 5
 # independently, so reducing paint frequency does not lose sensor samples.
 UI_REFRESH_MS = 200
 DEFAULT_CLOUD_ROOT = "http://20.8.1.15:5173/api/survey"
-CLOUD_RETRIES = 3
+# Three retries after the initial upload attempt.  The UI counts these as
+# Retry 1/3, Retry 2/3, and Retry 3/3 while it displays the live countdown.
+CLOUD_RETRY_DELAYS = (2, 5, 10)
 CLOUD_UPLOAD_TIMEOUT_SECS = 300
 GAUGE_NOMINAL_MM = 1676.0
 LASER_CAL_FILE = Path(os.environ.get("RAIL_LASER_CAL_FILE", PROJECT_DIR / "laser_cal.json"))
@@ -59,9 +61,7 @@ INCL_CAL_SAMPLE_INTERVAL_S = 0.05
 LOG_DIR = RUNTIME_DIR / "logs"
 STATUS_FILE = LOG_DIR / "cloud_status.json"
 QUEUE_FILE = LOG_DIR / "cloud_queue.json"
-CSV_FIELDS = [
-    "Sample No",
-    "Date & Time",
+SURVEY_METADATA_FIELDS = [
     "Name",
     "Designation",
     "Station No",
@@ -82,6 +82,11 @@ CSV_FIELDS = [
     "Curve Out",
     "OHE Mast (OHEM) Location",
     "Switch Expansion Joint (SEJ)",
+]
+CSV_FIELDS = [
+    "Sample No",
+    "Date & Time",
+    *SURVEY_METADATA_FIELDS,
     "Latitude",
     "Longitude",
     "Distance",
@@ -91,7 +96,30 @@ CSV_FIELDS = [
     "Crosslevel Status",
     "Twist",
     "Twist Status",
+    "Twist Start Distance (m)",
+    "Twist Start Crosslevel (mm)",
+    "Twist End Distance (m)",
+    "Twist End Crosslevel (mm)",
+    "Twist Distance (m)",
 ]
+
+
+def _format_optional_float(value):
+    if value is None:
+        return ""
+    number = float(value)
+    if not math.isfinite(number):
+        return ""
+    return f"{number:.4f}"
+
+
+def _station_metadata_for_row(station_values, is_first_row):
+    return {
+        field: str(station_values.get(field, "")) if is_first_row else ""
+        for field in SURVEY_METADATA_FIELDS
+    }
+
+
 STATION_REF_PRIORITY = [
     ("Station No", "Station"),
     ("Station Code", "Station"),
@@ -175,6 +203,43 @@ def _queue_csv(path: str) -> None:
             QUEUE_FILE.write_text(json.dumps(items, indent=2), encoding="utf-8")
 
 
+def _remove_queued_csv(path: str) -> None:
+    """Remove only a server-accepted queued file; preserve all other data."""
+    with _CLOUD_QUEUE_LOCK:
+        if not QUEUE_FILE.exists():
+            return
+        try:
+            items = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if isinstance(items, list):
+            QUEUE_FILE.write_text(
+                json.dumps([item for item in items if item != path], indent=2),
+                encoding="utf-8",
+            )
+
+
+def _queued_csv_has_data_rows(path: str) -> bool:
+    """Return False only for a readable CSV that has its header but no rows."""
+    try:
+        with open(path, newline="", encoding="utf-8") as handle:
+            return next(gui_app.csv.DictReader(handle), None) is not None
+    except OSError:
+        return False
+    except Exception:
+        # Keep unreadable files queued so a transient read problem cannot lose it.
+        return True
+
+
+def _prune_empty_queued_csvs() -> list:
+    """Do not submit header-only aborted surveys to the cloud API."""
+    queue = _read_queue()
+    kept = [path for path in queue if _queued_csv_has_data_rows(path)]
+    if kept != queue:
+        _write_queue(kept)
+    return kept
+
+
 def _write_cloud_status(
     ok: bool,
     message: str,
@@ -219,17 +284,18 @@ def _build_payload(csv_path: str):
             break
     if station_no:
         for row in rows:
-            row.setdefault("Station No", station_no)
-            row.setdefault("station_no", station_no)
+            if "Station No" not in row:
+                row["Station No"] = row.get("station_no") or station_no
+            if row.get("Station No") and "station_no" not in row:
+                row["station_no"] = row["Station No"]
             # The cloud API accepts camelCase aliases, but its old exporter
             # gives this alias precedence.  It must therefore carry the
             # dedicated Station Code, never the Station No.
-            row["stationCode"] = (
-                row.get("Station Code")
-                or row.get("station_code")
-                or station_code
-                or ""
-            ).strip()
+            row_station_code = row.get("Station Code") or row.get("station_code") or ""
+            if row_station_code:
+                row["stationCode"] = row_station_code.strip()
+            else:
+                row.pop("stationCode", None)
     body = json.dumps({
         "filename": os.path.basename(csv_path),
         "station_no": station_no,
@@ -260,6 +326,8 @@ def _send_curl(payload_bytes: bytes, timeout: int, use_gzip: bool = False):
             "--show-error",
             "--max-time",
             str(int(timeout)),
+            "--connect-timeout",
+            "5",
             "-H",
             "Content-Type:application/json",
         ]
@@ -314,7 +382,7 @@ def _format_cloud_error(exc: Exception) -> str:
 
 
 def _flush_cloud_queue(max_files: int = 1) -> int:
-    queue = _read_queue()
+    queue = _prune_empty_queued_csvs()
     if not queue:
         return 0
     remaining = []
@@ -330,10 +398,11 @@ def _flush_cloud_queue(max_files: int = 1) -> int:
             body, rows = _build_payload(path)
             _post_payload(body)
             uploaded += 1
-            print(
-                f"[Cloud] Uploaded queued file ({rows} rows): "
-                f"{os.path.basename(path)}"
+            message = (
+                f"Queued cloud upload successful: {os.path.basename(path)} "
+                f"({rows} rows)."
             )
+            _write_cloud_status(True, message, path)
         except Exception as exc:
             if _is_payload_too_large(exc):
                 # Do not wedge newer smaller surveys behind an oversized 413 file.
@@ -344,6 +413,13 @@ def _flush_cloud_queue(max_files: int = 1) -> int:
                 deferred_oversized.append(path)
                 continue
             remaining.append(path)
+            _write_cloud_status(
+                False,
+                f"Queued cloud upload still pending: {os.path.basename(path)}: "
+                f"{_format_cloud_error(exc)}",
+                path,
+                queued=True,
+            )
             remaining.extend(
                 queued_path for queued_path in queue[index + 1:]
                 if os.path.exists(queued_path)
@@ -691,21 +767,41 @@ class SharedMemorySensorThread(gui_app.SensorThread):
                     self._bridge.calibrate_zero()
                     self._needs_zero = False
                     self._emit_fault("")
+            except TimeoutError as exc:
+                self._timeout_streak = getattr(self, "_timeout_streak", 0) + 1
+                if self._timeout_streak >= 3:
+                    self._emit_fault(str(exc))
+                time.sleep(0.2)
+                continue
             except Exception as exc:
                 self._emit_fault(str(exc))
                 time.sleep(0.5)
                 continue
+            self._timeout_streak = 0
 
             try:
                 sample = self._bridge.next_display_sample()
                 self._raw_total = int(sample["encoder_count"])
                 self.motion.emit(self._bridge.is_moving(sample))
-                self._emit_fault("" if sample["scl_ok"] else "SCL3300 backend not ready")
+                if not sample["scl_ok"]:
+                    self._emit_fault("SCL3300 backend not ready")
+                elif not sample["encoder_ok"]:
+                    self._emit_fault("Encoder backend not ready")
+                else:
+                    # A recovered sensor must clear the prior red indicator.
+                    self._emit_fault("")
                 self.data_ready.emit(sample)
+            except TimeoutError as exc:
+                self._timeout_streak = getattr(self, "_timeout_streak", 0) + 1
+                if self._timeout_streak >= 3:
+                    self._emit_fault(str(exc))
+                time.sleep(0.2)
+                continue
             except Exception as exc:
                 self._emit_fault(str(exc))
                 time.sleep(0.5)
                 continue
+            self._timeout_streak = 0
             self.msleep(poll_ms)
 
 
@@ -753,7 +849,6 @@ class BufferedCSVLogger(gui_app.CSVLogger):
         self._f = open(self.path, "w", newline="", encoding="utf-8")
         self._w = gui_app.csv.DictWriter(self._f, fieldnames=CSV_FIELDS)
         self._w.writeheader()
-        self._rows = []
         self._hl_s = hl_sec
         self._next_hl = time.time() + hl_sec
         self._mark = []
@@ -772,17 +867,20 @@ class BufferedCSVLogger(gui_app.CSVLogger):
         except (ValueError, TypeError):
             curr_dist = 0.0
 
-        # Dump every incoming sample with instantaneous (unaveraged) sensor values.
-        self._last_logged_dist = curr_dist
+        step = max(0.25, getattr(self, "sampling_distance_m", 0.25))
+        # Keep the original 5 mm tolerance for encoder rounding at each step.
+        if self._last_logged_dist is not None:
+            delta = abs(curr_dist - self._last_logged_dist)
+            if delta < (step - 0.005):
+                return
+            num_steps = max(1, int(round(delta / step)))
+            direction = 1.0 if curr_dist >= self._last_logged_dist else -1.0
+            self._last_logged_dist += direction * num_steps * step
+        else:
+            self._last_logged_dist = curr_dist
 
-        track_app = getattr(self, "_track_app", None)
-        if track_app is not None:
-            try:
-                _apply_station_reference(track_app)
-            except Exception:
-                pass
         gauge_num = round(float(d.get("raw_gauge_mm", d.get("gauge", 0.0))), 2)
-        cross_num = round(float(d.get("raw_cross_mm", d.get("cross", 0.0))), 2)
+        cross_num = round(float(d.get("cross", d.get("raw_cross_mm", 0.0))), 2)
         twist_num = round(float(d.get("raw_twist_mm_m", d.get("twist", 0.0))), 2)
         cross = cross_num
         twist = twist_num
@@ -790,26 +888,7 @@ class BufferedCSVLogger(gui_app.CSVLogger):
         row = {
             "Sample No": self.count + 1,
             "Date & Time": gui_app.datetime.now().strftime("%d-%m-%Y %H:%M:%S"),
-            "Name": str(self._station_values.get("Name", "")),
-            "Designation": str(self._station_values.get("Designation", "")),
-            "Station No": str(self._station_values.get("Station No", "")),
-            "Station Code": str(self._station_values.get("Station Code", "")),
-            "Chainage": str(self._station_values.get("Chainage", "")),
-            "Loop/Line Siding": str(self._station_values.get("Loop/Line Siding", "")),
-            "Turn-out No": str(self._station_values.get("Turn-out No", "")),
-            "Curve No": str(self._station_values.get("Curve No", "")),
-            "Level Crossing No": str(self._station_values.get("Level Crossing No", "")),
-            "Hectometer Post": str(self._station_values.get("Hectometer Post", "")),
-            "Bridge (Start)": str(self._station_values.get("Bridge (Start)", "")),
-            "Bridge (End)": str(self._station_values.get("Bridge (End)", "")),
-            "Level Crossing (LC) In": str(self._station_values.get("Level Crossing (LC) In", "")),
-            "Level Crossing (LC) Out": str(self._station_values.get("Level Crossing (LC) Out", "")),
-            "Kilometer Post (KM)": str(self._station_values.get("Kilometer Post (KM)", "")),
-            "Points & Crossing (P&C)": str(self._station_values.get("Points & Crossing (P&C)", "")),
-            "Curve-In": str(self._station_values.get("Curve-In", "")),
-            "Curve Out": str(self._station_values.get("Curve Out", "")),
-            "OHE Mast (OHEM) Location": str(self._station_values.get("OHE Mast (OHEM) Location", "")),
-            "Switch Expansion Joint (SEJ)": str(self._station_values.get("Switch Expansion Joint (SEJ)", "")),
+            **_station_metadata_for_row(self._station_values, self.count == 0),
             "Latitude": f"{float(d.get('lat', 0.0)):.5f}",
             "Longitude": f"{float(d.get('lon', 0.0)):.5f}",
             "Distance": f"{float(d.get('dist', 0.0)):.2f}",
@@ -819,8 +898,12 @@ class BufferedCSVLogger(gui_app.CSVLogger):
             "Crosslevel Status": gui_app.get_parameter_status("Crosslevel", cross_num, cfg=cfg_obj),
             "Twist": f"{twist_num:.2f}",
             "Twist Status": gui_app.get_parameter_status("Twist", twist_num, cfg=cfg_obj),
+            "Twist Start Distance (m)": _format_optional_float(d.get("twist_start_dist_m")),
+            "Twist Start Crosslevel (mm)": _format_optional_float(d.get("twist_start_cross_mm")),
+            "Twist End Distance (m)": _format_optional_float(d.get("twist_end_dist_m")),
+            "Twist End Crosslevel (mm)": _format_optional_float(d.get("twist_end_cross_mm")),
+            "Twist Distance (m)": _format_optional_float(d.get("twist_distance_m")),
         }
-        self._rows.append((time.time(), row))
         self._w.writerow(row)
         self._unflushed += 1
         if self._unflushed >= CSV_FLUSH_ROWS:
@@ -842,10 +925,12 @@ class BufferedCSVLogger(gui_app.CSVLogger):
 
 class CloudPushThread(gui_app.QThread):
     done = gui_app.pyqtSignal(bool, str)
+    progress = gui_app.pyqtSignal(str)
 
-    def __init__(self, csv_path, parent=None):
+    def __init__(self, csv_path, parent=None, queued_retry=False):
         super().__init__(parent)
         self.csv_path = csv_path
+        self.queued_retry = bool(queued_retry)
 
     def run(self):
         global CLOUD_URL
@@ -869,24 +954,28 @@ class CloudPushThread(gui_app.QThread):
             False, f"Uploading current survey: {filename}", self.csv_path,
             state="uploading",
         )
-        for attempt in range(CLOUD_RETRIES):
+        total_attempts = len(CLOUD_RETRY_DELAYS) + 1
+        for attempt in range(total_attempts):
             try:
                 _post_payload(body)
                 msg = f"Cloud upload successful: {filename} ({rows_count} rows)."
                 _write_cloud_status(True, msg, self.csv_path)
+                if self.queued_retry:
+                    _remove_queued_csv(self.csv_path)
+                else:
+                    try:
+                        remaining = _flush_cloud_queue(max_files=1)
+                        if remaining:
+                            print(
+                                f"[Cloud] Current survey uploaded; "
+                                f"{remaining} older file(s) remain queued."
+                            )
+                    except Exception as exc:
+                        print(f"[Cloud] Current survey uploaded; queue retry failed: {exc}")
                 self.done.emit(True, msg)
-                try:
-                    remaining = _flush_cloud_queue(max_files=1)
-                    if remaining:
-                        print(
-                            f"[Cloud] Current survey uploaded; "
-                            f"{remaining} older file(s) remain queued."
-                        )
-                except Exception as exc:
-                    print(f"[Cloud] Current survey uploaded; queue retry failed: {exc}")
                 return
             except Exception as exc:
-                if _is_payload_too_large(exc) or attempt == CLOUD_RETRIES - 1:
+                if _is_payload_too_large(exc) or attempt == total_attempts - 1:
                     reason = _format_cloud_error(exc)
                     _queue_csv(self.csv_path)
                     queued_msg = (
@@ -896,7 +985,77 @@ class CloudPushThread(gui_app.QThread):
                     _write_cloud_status(False, queued_msg, self.csv_path, queued=True)
                     self.done.emit(False, queued_msg)
                     return
-                time.sleep(2 ** attempt)
+                retry_number = attempt + 1
+                delay = CLOUD_RETRY_DELAYS[attempt]
+                for remaining_seconds in range(delay, 0, -1):
+                    self.progress.emit(
+                        f"Upload attempt failed. Retry {retry_number}/3 "
+                        f"starts in {remaining_seconds} second(s)…"
+                    )
+                    time.sleep(1)
+                self.progress.emit(f"Retry {retry_number}/3 uploading…")
+
+
+class CloudQueueRetryThread(gui_app.QThread):
+    """Retry queued surveys only after the operator confirms it in the GUI."""
+    done = gui_app.pyqtSignal(int, int, str)
+    progress = gui_app.pyqtSignal(str)
+
+    def run(self):
+        before = len(_read_queue())
+        if not before:
+            self.done.emit(0, 0, "No queued cloud upload remains.")
+            return
+        for attempt in range(len(CLOUD_RETRY_DELAYS) + 1):
+            try:
+                remaining = _flush_cloud_queue(max_files=1)
+            except Exception as exc:
+                remaining = before
+                last_error = _format_cloud_error(exc)
+            else:
+                if len(remaining) < before:
+                    self.done.emit(1, len(remaining), "Queued cloud upload successful.")
+                    return
+                last_error = "cloud server did not accept the queued file"
+            if attempt == len(CLOUD_RETRY_DELAYS):
+                self.done.emit(0, len(remaining), f"Queued cloud upload failed: {last_error}.")
+                return
+            retry_number = attempt + 1
+            delay = CLOUD_RETRY_DELAYS[attempt]
+            for remaining_seconds in range(delay, 0, -1):
+                self.progress.emit(
+                    f"Queued upload failed. Retry {retry_number}/3 "
+                    f"starts in {remaining_seconds} second(s)…"
+                )
+                time.sleep(1)
+            self.progress.emit(f"Queued upload retry {retry_number}/3 uploading…")
+
+
+class CloudPushUiBridge(gui_app.QObject):
+    """Deliver worker-thread upload signals safely on the GUI thread."""
+    def __init__(self, track_app, notify):
+        super().__init__(track_app)
+        self.track_app = track_app
+        self.notify = notify
+
+    def on_progress(self, text):
+        _show_cloud_progress(self.track_app, text)
+
+    def on_done(self, ok, message):
+        _cloud_done(self.track_app, ok, message, notify=self.notify)
+
+
+class CloudQueueRetryUiBridge(gui_app.QObject):
+    """Deliver queued-retry worker signals safely on the GUI thread."""
+    def __init__(self, track_app):
+        super().__init__(track_app)
+        self.track_app = track_app
+
+    def on_progress(self, text):
+        _show_cloud_progress(self.track_app, text)
+
+    def on_done(self, uploaded, remaining, message):
+        _queue_retry_done(self.track_app, uploaded, remaining, message)
 
 
 class UsbExportThread(gui_app.QThread):
@@ -923,10 +1082,16 @@ class UsbExportThread(gui_app.QThread):
 
 
 class RuntimeNetThread(gui_app.NetThread):
+    queue_retry_due = gui_app.pyqtSignal()
+
     def __init__(self, cfg):
         super().__init__(cfg)
         self._stop = False
-        self._last_queue_flush = 0.0
+        self._last_queue_prompt = 0.0
+        self._recording = False
+
+    def set_recording(self, recording: bool):
+        self._recording = bool(recording)
 
     def stop(self):
         self._stop = True
@@ -934,15 +1099,12 @@ class RuntimeNetThread(gui_app.NetThread):
     def run(self):
         while not self._stop:
             cloud_ok = self._ping()
-            self.status.emit(self._lte(), cloud_ok)
-            if cloud_ok and not gui_app.HW_SIM and CLOUD_URL:
+            self.status.emit(self._lte(), self._vpn())
+            if cloud_ok and not self._recording and not gui_app.HW_SIM and CLOUD_URL:
                 now = time.time()
-                if (now - self._last_queue_flush) >= 60.0 and _read_queue():
-                    self._last_queue_flush = now
-                    try:
-                        _flush_cloud_queue(max_files=1)
-                    except Exception as exc:
-                        print(f"[Cloud] Background queue retry error: {exc}")
+                if (now - self._last_queue_prompt) >= 60.0 and _read_queue():
+                    self._last_queue_prompt = now
+                    self.queue_retry_due.emit()
             self.sleep(15)
 
     def _ping(self):
@@ -1239,6 +1401,29 @@ def _refresh_latest_data(self):
         return
     if latest != getattr(self, "_rendered_sensor_data", None):
         self.dash.update_data(latest)
+        card = getattr(self.dash, "_cards", {}).get("twist")
+        if card is not None:
+            values = (
+                latest.get("twist_start_dist_m"),
+                latest.get("twist_start_cross_mm"),
+                latest.get("twist_end_dist_m"),
+                latest.get("twist_end_cross_mm"),
+                latest.get("twist_distance_m"),
+            )
+            if all(value is not None for value in values):
+                start_dist, start_cross, end_dist, end_cross, measured_dist = map(float, values)
+                tooltip = (
+                    "Twist = (end cross-level - start cross-level) / measured encoder distance\n"
+                    f"({end_cross:.3f} - {start_cross:.3f}) mm / {measured_dist:.4f} m\n"
+                    f"Start: {start_cross:.3f} mm at {start_dist:.4f} m\n"
+                    f"End: {end_cross:.3f} mm at {end_dist:.4f} m\n"
+                    "3 m is the target interval; the denominator is the actual distance."
+                )
+            else:
+                tooltip = "Twist uses cross-level change divided by the actual encoder distance between samples."
+            card.setToolTip(tooltip)
+            for child in card.findChildren(gui_app.QWidget):
+                child.setToolTip(tooltip)
         self._rendered_sensor_data = dict(latest)
     if self.stack.currentWidget() is self.entry:
         self.entry.push_sensor_data(latest)
@@ -1390,23 +1575,23 @@ def _runtime_save_entry(self):
     if hasattr(self, "_runtime_save_btn"):
         self._runtime_save_btn.setText("DATA ENTRY SAVED")
         gui_app.QTimer.singleShot(1800, lambda: self._runtime_save_btn.setText("SAVE DATA ENTRY"))
-    if hasattr(app, "topbar"):
-        app.topbar.push_error("")
 
 
 def _clear_data_entry_after_recording(track_app):
     """Require fresh Data Entry values for every new survey recording."""
     track_app._runtime_saved_entry_values = {}
+    logger = getattr(track_app, "logger", None)
+    if logger is not None:
+        logger._station_values = {}
+        logger.set_reference("", "")
+        logger.set_station("")
     entry = getattr(track_app, "entry", None)
     if entry is None:
         return
     for panel_name in ("_station_params", "_feature_panel"):
         panel = getattr(entry, panel_name, None)
         for field in getattr(panel, "_fields", {}).values():
-            try:
-                field.set_value("")
-            except Exception:
-                pass
+            field.set_value("")
 
 
 def _runtime_tune_station_params(data_entry_page):
@@ -2081,27 +2266,208 @@ def _position_topbar_close_button(track_app):
     btn.move(150, max(8, (topbar_h - btn.height()) // 2))
 
 
-def _cloud_done(self, ok, message, notify=True):
-    if not notify:
+def runtime_on_fault(self, message):
+    """Clear the top-bar sensor alarm as soon as the sensor thread recovers."""
+    self.topbar.push_error(f"Sensor: {message}" if message else "")
+
+
+def _request_safe_shutdown(track_app):
+    answer = gui_app.QMessageBox.question(
+        track_app,
+        "Shutdown system",
+        "Safely shut down the BBB?\n\n"
+        "Any active recording will be stopped and saved before shutdown. "
+        "Switch off external power only after the screen turns off.",
+        gui_app.QMessageBox.Yes | gui_app.QMessageBox.No,
+        gui_app.QMessageBox.No,
+    )
+    if answer != gui_app.QMessageBox.Yes:
         return
+
+    # Stop through the normal recording path so the active CSV is flushed and
+    # the cloud retry queue remains safely persisted on storage.
+    if getattr(track_app.dash, "_running", False):
+        track_app.dash._do_toggle()
+    elif getattr(track_app.sensor, "active", False):
+        track_app.sensor.active = False
+        track_app.logger.stop()
+
+    button = getattr(track_app, "_shutdown_button", None)
+    if button is not None:
+        button.setEnabled(False)
+        button.setText("SHUTTING DOWN...")
+    try:
+        subprocess.Popen(
+            ["sudo", "-n", "shutdown", "-h", "now"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    except OSError:
+        if button is not None:
+            button.setEnabled(True)
+            button.setText("⏻  SHUTDOWN")
+        gui_app.QMessageBox.warning(track_app, "Shutdown system", "Could not start safe shutdown.")
+
+
+def _add_shutdown_button(track_app):
+    """Place the system power control at the bottom-right of the dashboard."""
+    if getattr(track_app, "_shutdown_button", None) is not None:
+        return
+    dashboard_layout = track_app.dash.layout()
+    if dashboard_layout is None or dashboard_layout.count() == 0:
+        return
+    footer = dashboard_layout.itemAt(dashboard_layout.count() - 1).widget()
+    if footer is None or footer.layout() is None:
+        return
+    button = gui_app.QPushButton("⏻  SHUTDOWN")
+    button.setObjectName("SafeShutdown")
+    button.setFixedHeight(58)
+    button.setMinimumWidth(142)
+    button.setStyleSheet(
+        f"QPushButton{{background:#FFEBEE; border:2px solid {gui_app.RED}; border-radius:8px;"
+        f"color:{gui_app.RED}; font-size:11pt; font-weight:bold; padding:0 12px;}}"
+        f"QPushButton:pressed{{background:{gui_app.RED}; color:#FFFFFF;}}"
+        "QPushButton:disabled{background:#EEF0F3; border-color:#C8D0DA; color:#8A94A6;}"
+    )
+    button.clicked.connect(lambda: _request_safe_shutdown(track_app))
+    # The dashboard footer ends with a stretch, so this is anchored right.
+    footer.layout().addWidget(button)
+    track_app._shutdown_button = button
+
+
+def _cloud_dialog(self):
+    """Use one dialog for uploading, retry prompts, and final results."""
+    box = getattr(self, "_cloud_dialog_box", None)
+    if box is None:
+        box = gui_app.QMessageBox(self)
+        box.setWindowTitle("Cloud upload")
+        box.setModal(False)
+        self._cloud_dialog_box = box
+    return box
+
+
+def _clear_cloud_dialog_buttons(box):
+    for button in box.buttons():
+        box.removeButton(button)
+        # Do not delete a button synchronously: it may be the button whose
+        # clicked signal is currently dispatching the retry action.
+        button.deleteLater()
+    box.setStandardButtons(gui_app.QMessageBox.NoButton)
+
+
+def _close_cloud_dialog(self, box):
+    if getattr(self, "_cloud_dialog_box", None) is box:
+        box.close()
+
+
+def _show_cloud_progress(self, text: str):
+    box = _cloud_dialog(self)
+    _clear_cloud_dialog_buttons(box)
+    box.setIcon(gui_app.QMessageBox.Information)
+    box.setText(text)
+    box.setInformativeText("Please wait. The CSV remains safely stored on the BBB if upload cannot complete.")
+    box.show()
+    box.raise_()
+    box.activateWindow()
+    return box
+
+
+def _show_cloud_result(self, ok, message, notify=True):
+    box = _cloud_dialog(self)
+    _clear_cloud_dialog_buttons(box)
+    if not notify:
+        _close_cloud_dialog(self, box)
+        return
+    box.setIcon(gui_app.QMessageBox.Information if ok else gui_app.QMessageBox.Warning)
+    box.setText("Cloud upload successful" if ok else "Cloud upload queued")
+    box.setInformativeText(message)
+    box.show()
+    box.raise_()
     if ok:
-        self.topbar.push_error("")
-        gui_app.QMessageBox.information(self, "Cloud upload", message)
+        acknowledge = box.addButton("OK", gui_app.QMessageBox.ActionRole)
+        acknowledge.clicked.connect(lambda: _close_cloud_dialog(self, box))
     else:
-        self.topbar.push_error(message)
-        gui_app.QMessageBox.warning(self, "Cloud upload failed", message)
+        close = box.addButton("Close", gui_app.QMessageBox.ActionRole)
+        close.clicked.connect(lambda: _close_cloud_dialog(self, box))
 
 
-def _push_csv_to_cloud(self, csv_path, wait=False, notify=True):
+def _cloud_done(self, ok, message, notify=True):
+    _show_cloud_result(self, ok, message, notify=notify)
+
+
+def _queue_retry_due(self):
+    if getattr(self.sensor, "active", False) or getattr(self, "_cloud_retry_paused", False):
+        return
+    if getattr(self, "_queue_retry_thread", None) and self._queue_retry_thread.isRunning():
+        return
+    queue = _prune_empty_queued_csvs()
+    if not queue:
+        return
+    box = _cloud_dialog(self)
+    _clear_cloud_dialog_buttons(box)
+    box.setIcon(gui_app.QMessageBox.Question)
+    box.setText(f"{len(queue)} survey file(s) are waiting for cloud upload.")
+    box.setInformativeText("Network and VPN are available. Retry the oldest queued file now?")
+    retry = box.addButton("Retry now", gui_app.QMessageBox.ActionRole)
+    stop = box.addButton("Stop automatic retries", gui_app.QMessageBox.ActionRole)
+    # Let QMessageBox finish processing the touch/click before reusing it for
+    # progress.  Closing/reconfiguring it inside the click stack can terminate
+    # the X session on this PyQt5/BBB combination.
+    retry.clicked.connect(lambda: gui_app.QTimer.singleShot(
+        0, lambda: _queue_retry_choice(self, True, queue[0], box)
+    ))
+    stop.clicked.connect(lambda: gui_app.QTimer.singleShot(
+        0, lambda: _queue_retry_choice(self, False, queue[0], box)
+    ))
+    box.show()
+    box.raise_()
+    box.activateWindow()
+
+
+def _queue_retry_choice(self, retry, first_path, box):
+    # Always dismiss the prompt before either retrying or pausing.
+    _close_cloud_dialog(self, box)
+    if not retry:
+        self._cloud_retry_paused = True
+        _write_cloud_status(
+            False,
+            "Automatic queued cloud retries paused by operator; files remain saved locally.",
+            first_path, queued=True, state="retry_paused",
+        )
+        return
+    self._cloud_retry_paused = False
+    _write_cloud_status(
+        False,
+        "Operator started queued cloud retry.",
+        first_path, queued=True, state="retrying",
+    )
+    # Use the same well-tested upload worker as a just-completed survey.
+    # The old separate queue worker was the only code path able to recreate
+    # the active message box while its touch callback was still unwinding.
+    _push_csv_to_cloud(self, first_path, notify=True, queued_retry=True)
+
+
+def _queue_retry_done(self, uploaded, remaining, message):
+    if uploaded:
+        suffix = f" {remaining} file(s) remain queued." if remaining else " All queued files are uploaded."
+        _show_cloud_result(self, True, message + suffix)
+    else:
+        _show_cloud_result(self, False, message + " Files remain saved locally for a later retry.")
+
+
+def _push_csv_to_cloud(self, csv_path, wait=False, notify=True, queued_retry=False):
     if not csv_path or not CLOUD_URL:
         return
     if getattr(self, "_cloud_thread", None) and self._cloud_thread.isRunning():
         _queue_csv(csv_path)
         return
-    self._cloud_thread = CloudPushThread(csv_path, self)
-    self._cloud_thread.done.connect(
-        lambda ok, msg: _cloud_done(self, ok, msg, notify=notify)
-    )
+    if notify:
+        _show_cloud_progress(self, "Uploading Survey File to Cloud...")
+    self._cloud_thread = CloudPushThread(csv_path, self, queued_retry=queued_retry)
+    self._cloud_ui_bridge = CloudPushUiBridge(self, notify)
+    self._cloud_thread.progress.connect(self._cloud_ui_bridge.on_progress)
+    self._cloud_thread.done.connect(self._cloud_ui_bridge.on_done)
     self._cloud_thread.start()
     if wait:
         if not self._cloud_thread.wait(5000):
@@ -2143,14 +2509,17 @@ def _offer_usb_export(self, csv_path):
 
 def optimized_on_toggle(self, running):
     self.sensor.active = running
+    if hasattr(self, "net") and hasattr(self.net, "set_recording"):
+        self.net.set_recording(running)
     if running:
+        # A fresh survey must not be interrupted by a queued cloud retry.
+        self._cloud_retry_paused = False
         if hasattr(self.dash, "_smpl_btn"):
             self.dash._smpl_btn.setEnabled(False)
             self.dash._smpl_btn.setToolTip("Sampling interval cannot be changed during measurement (RDSO Cl. 3.14)")
         # Data-entry values are optional, but must never be replaced with
         # invented defaults.  A saved UI value is used; otherwise its CSV
         # cell stays blank.
-        _apply_station_reference(self)
         if False:
             self.sensor.active = False
             gui_app.QMessageBox.warning(
@@ -2161,11 +2530,11 @@ def optimized_on_toggle(self, running):
             return
         self.logger.set_reference("", "")
         self.logger.set_station("")
+        _apply_station_reference(self)
         self.sensor.reset()
         self.history = {k: [] for k in self.history}
         self.logger.start(self.cfg["csv_dir"], self.cfg.get("hl_sec", 30),
                           sampling_distance_m=self.cfg.get("sampling_distance_m", 0.25))
-        _apply_station_reference(self)
         if hasattr(self, "_check_storage_usage"):
             gui_app.QTimer.singleShot(200, self._check_storage_usage)
     else:
@@ -2260,11 +2629,16 @@ def patched_trackapp_init(original_init):
         self.net.wait(1000)
         self.net = RuntimeNetThread(self.cfg)
         self.net.status.connect(self._on_net)
+        self.net.queue_retry_due.connect(lambda: _queue_retry_due(self))
+        self._cloud_retry_paused = False
+        self._cloud_dialog_box = None
+        self._queue_retry_thread = None
         self.net.start()
         self._ui_refresh_timer = gui_app.QTimer(self)
         self._ui_refresh_timer.setInterval(UI_REFRESH_MS)
         self._ui_refresh_timer.timeout.connect(lambda: _refresh_latest_data(self))
         self._ui_refresh_timer.start()
+        _add_shutdown_button(self)
         # railgui25 now provides its own left-aligned close control.  Retain
         # this fallback only for older GUI versions that do not have one.
         if hasattr(self, "topbar") and not hasattr(self.topbar, "sig_close_requested"):
@@ -2308,6 +2682,7 @@ def apply_runtime_patches() -> None:
     gui_app.TrackApp._apply_screen_geometry = safe_apply_screen_geometry
     gui_app.TrackApp._on_data = optimized_on_data
     gui_app.TrackApp._on_toggle = optimized_on_toggle
+    gui_app.TrackApp._on_fault = runtime_on_fault
     gui_app.TrackApp.keyPressEvent = runtime_key_press
     gui_app.TrackApp.resizeEvent = runtime_resize_event
     gui_app.TrackApp.showEvent = runtime_show_event
