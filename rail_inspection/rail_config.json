@@ -19,7 +19,7 @@
     "calibrated": false
   },
   "incl": {
-    "offset": 12.9506,
+    "offset": -2.3886,
     "factor": 1.0742,
     "calibrated": true
   },
@@ -31,7 +31,7 @@
   },
   "gauge_cal": {
     "scale": 1.151656,
-    "offset": -257.537175,
+    "offset": -261.777175,
     "calibrated": true,
     "_note": "Track Gauge linear correction: Actual=scale×gauge+offset. From field tests 1670.0-1685.7mm ref (Trolley 2)."
   },
