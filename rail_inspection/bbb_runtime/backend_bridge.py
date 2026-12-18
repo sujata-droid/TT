@@ -12,7 +12,7 @@ import statistics
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Deque, Dict, List, Optional
+from typing import Deque, Dict, List, Optional, Tuple
 
 
 SHM_PATH = os.environ.get("RAIL_SENSOR_SHM", "/dev/shm/rail_sensor_shm")
@@ -45,18 +45,11 @@ WARMUP_SECONDS = 2.0
 DIAG_CAPTURE_SECONDS = 6.0
 ZERO_CAPTURE_SECONDS = 2.0
 
-CROSS_AVG_TAPS = 15
-TWIST_AVG_TAPS = 5
 GAUGE_AVG_TAPS = 1
 DIST_AVG_TAPS = 1
 
-CROSS_DEADBAND_MM = 0.08
-TWIST_DEADBAND_MM_M = 0.02
 GAUGE_DEADBAND_MM = 0.20
 DIST_DEADBAND_M = 0.0
-
-ZERO_HOLD_MM = 0.0
-TWIST_ZERO_HOLD_MM_M = 0.02
 
 MOTION_CROSS_MM = 0.15
 MOTION_TWIST_MM_M = 0.15
@@ -149,6 +142,30 @@ def _queue_mean(values: Deque[float]) -> float:
     if not values:
         return 0.0
     return sum(values) / float(len(values))
+
+
+def _nearest_twist_sample(
+    samples: List[Tuple[float, float]], target_distance_m: float, tolerance_m: float
+) -> Optional[Tuple[float, float]]:
+    if not samples:
+        return None
+    sample = min(samples, key=lambda item: abs(item[0] - target_distance_m))
+    if abs(sample[0] - target_distance_m) > tolerance_m:
+        return None
+    return sample
+
+
+def _twist_from_endpoints(
+    start: Tuple[float, float], end: Tuple[float, float]
+) -> Optional[float]:
+    start_distance, start_cross = start
+    end_distance, end_cross = end
+    measured_distance = abs(end_distance - start_distance)
+    if not all(math.isfinite(value) for value in (start_distance, start_cross, end_distance, end_cross)):
+        return None
+    if measured_distance <= 0.0:
+        return None
+    return (end_cross - start_cross) / measured_distance
 
 
 @dataclass
@@ -262,8 +279,6 @@ class SharedMemoryBridge:
         self._gps = GPSDReader()
         self._last_update_count = None
         self._encoder_count = 0
-        self._cross_hist: Deque[float] = deque(maxlen=CROSS_AVG_TAPS)
-        self._twist_hist: Deque[float] = deque(maxlen=TWIST_AVG_TAPS)
         self._gauge_hist: Deque[float] = deque(maxlen=GAUGE_AVG_TAPS)
         self._dist_hist: Deque[float] = deque(maxlen=DIST_AVG_TAPS)
         self._display = {
@@ -284,14 +299,23 @@ class SharedMemoryBridge:
         }
         self._last_motion_sample = None
         self._chainage_offset = None
+        self._speed_last_dist = None
+        self._speed_last_ts_us = None
+        self._speed_kmh = 0.0
         self._session_zero_cross_mm = 0.0
         self._zero_calibrated = True
         self._twist_sample_step_m = 0.25
         self._twist_baseline_m = 3.0
-        self._twist_baseline_steps = max(1, int(round(self._twist_baseline_m / self._twist_sample_step_m)))
-        self._twist_step_samples: Dict[int, float] = {}
-        self._twist_last_step_index: Optional[int] = None
+        self._twist_step_samples: Dict[int, Tuple[float, float]] = {}
+        self._twist_boundary_samples: Dict[int, Tuple[float, float]] = {}
         self._last_completed_chord: int = 0
+        self._twist_endpoints = {
+            "twist_start_dist_m": None,
+            "twist_start_cross_mm": None,
+            "twist_end_dist_m": None,
+            "twist_end_cross_mm": None,
+            "twist_distance_m": None,
+        }
 
     def close(self) -> None:
         self._gps.close()
@@ -311,18 +335,27 @@ class SharedMemoryBridge:
     def reset_display_reference(self) -> None:
         self._chainage_offset = self._display.get("raw_dist_m", 0.0)
         self._last_motion_sample = None
-        self._cross_hist.clear()
-        self._twist_hist.clear()
+        self._speed_last_dist = None
+        self._speed_last_ts_us = None
+        self._speed_kmh = 0.0
         self._gauge_hist.clear()
         self._dist_hist.clear()
         self._twist_step_samples.clear()
-        self._twist_last_step_index = None
+        self._twist_boundary_samples.clear()
         self._last_completed_chord = 0
+        self._twist_endpoints = {
+            "twist_start_dist_m": None,
+            "twist_start_cross_mm": None,
+            "twist_end_dist_m": None,
+            "twist_end_cross_mm": None,
+            "twist_distance_m": None,
+        }
         self._display.update({
             "twist": 0.0,
             "dist": 0.0,
             "raw_twist_mm_m": 0.0,
         })
+        self._display.update(self._twist_endpoints)
 
     def _ensure_open(self) -> None:
         if self._shm is not None:
@@ -464,80 +497,108 @@ class SharedMemoryBridge:
             raise RuntimeError("zero calibration did not collect any inclinometer samples")
         self._session_zero_cross_mm = statistics.mean(samples)
         self._zero_calibrated = True
-        self._cross_hist.clear()
         self._display["cross"] = 0.0
         return self._session_zero_cross_mm
 
     def _smooth_display(self, values: Dict[str, float], frame: RawFrame) -> Dict[str, float]:
-        cross = values["cross"] - self._session_zero_cross_mm
+        raw_cross = values["cross"] - self._session_zero_cross_mm
+        cross = _rounded(raw_cross)
 
-        self._cross_hist.append(cross)
         self._gauge_hist.append(values["gauge"])
         self._dist_hist.append(values["dist"])
 
-        cross_avg = _queue_mean(self._cross_hist)
         gauge_avg = _queue_mean(self._gauge_hist)
         dist_avg = _queue_mean(self._dist_hist)
         session_dist = max(0.0, values["dist"])
         display_dist = _rounded(session_dist)
         step_index = int(round(session_dist / self._twist_sample_step_m)) if self._twist_sample_step_m > 0 else 0
-        if self._twist_last_step_index is None or step_index != self._twist_last_step_index:
-            self._twist_step_samples[step_index] = cross
-            self._twist_last_step_index = step_index
+        self._twist_step_samples[step_index] = (session_dist, cross)
+        oldest_distance = max(0.0, session_dist - 2.0 * self._twist_baseline_m)
+        self._twist_step_samples = {
+            index: sample for index, sample in self._twist_step_samples.items()
+            if sample[0] >= oldest_distance
+        }
 
         completed_chords = int(display_dist / self._twist_baseline_m) if self._twist_baseline_m > 0 else 0
         if completed_chords < 1:
-            # Below the 3.0m baseline (e.g. 0.0m to 2.9m); no complete chord yet
             twist_raw = 0.0
             self._last_completed_chord = 0
         else:
-            if completed_chords != self._last_completed_chord:
-                # Newly reached an exact baseline multiple on the display (3.0m, 6.0m, 9.0m...)
+            if completed_chords > self._last_completed_chord:
                 self._last_completed_chord = completed_chords
-                curr_step = completed_chords * self._twist_baseline_steps
-                prev_step = (completed_chords - 1) * self._twist_baseline_steps
-
-                def _get_step(target):
-                    if target in self._twist_step_samples:
-                        return self._twist_step_samples[target]
-                    for delta in (1, -1, 2, -2):
-                        if (target + delta) in self._twist_step_samples:
-                            return self._twist_step_samples[target + delta]
-                    return cross
-
-                sample_curr = _get_step(curr_step)
-                sample_prev = _get_step(prev_step)
-                twist_raw = (sample_curr - sample_prev) / self._twist_baseline_m
+                samples = list(self._twist_step_samples.values())
+                target_start = (completed_chords - 1) * self._twist_baseline_m
+                target_end = completed_chords * self._twist_baseline_m
+                tolerance = self._twist_sample_step_m
+                start_boundary = completed_chords - 1
+                sample_start = self._twist_boundary_samples.get(start_boundary)
+                if sample_start is None:
+                    sample_start = _nearest_twist_sample(samples, target_start, tolerance)
+                sample_end = self._twist_boundary_samples.get(completed_chords)
+                if sample_end is None:
+                    sample_end = _nearest_twist_sample(samples, target_end, tolerance)
+                calculated_twist = (
+                    _twist_from_endpoints(sample_start, sample_end)
+                    if sample_start is not None and sample_end is not None
+                    else None
+                )
+                if calculated_twist is not None:
+                    twist_raw = calculated_twist
+                    self._twist_boundary_samples[start_boundary] = sample_start
+                    self._twist_boundary_samples[completed_chords] = sample_end
+                    self._twist_boundary_samples = {
+                        boundary: sample
+                        for boundary, sample in self._twist_boundary_samples.items()
+                        if boundary >= start_boundary
+                    }
+                    self._twist_endpoints = {
+                        "twist_start_dist_m": sample_start[0],
+                        "twist_start_cross_mm": sample_start[1],
+                        "twist_end_dist_m": sample_end[0],
+                        "twist_end_cross_mm": sample_end[1],
+                        "twist_distance_m": abs(sample_end[0] - sample_start[0]),
+                    }
+                else:
+                    twist_raw = self._display.get("raw_twist_mm_m", 0.0)
             else:
-                # Hold current chord's twist until the next 3m multiple is reached
                 twist_raw = self._display.get("raw_twist_mm_m", 0.0)
 
-        self._twist_hist.clear()
-        self._twist_hist.append(twist_raw)
-        twist_avg = _queue_mean(self._twist_hist)
-
-        if abs(cross_avg) < ZERO_HOLD_MM:
-            cross_avg = 0.0
-        if abs(twist_avg) < TWIST_ZERO_HOLD_MM_M and step_index == 0:
-            twist_avg = 0.0
-
-        self._display["cross"] = _rounded(_stable_update(self._display["cross"], cross_avg, CROSS_DEADBAND_MM))
-        self._display["twist"] = _rounded_twist(_stable_update(self._display["twist"], twist_avg, TWIST_DEADBAND_MM_M))
+        self._display["cross"] = cross
+        self._display["twist"] = _rounded_twist(twist_raw)
         self._display["gauge"] = _rounded(_stable_update(self._display["gauge"], gauge_avg, GAUGE_DEADBAND_MM))
         self._display["dist"] = _rounded_dist(_stable_update(self._display["dist"], dist_avg, DIST_DEADBAND_M))
         gps = self._gps.poll()
         self._display["lat"] = gps["lat"]
         self._display["lon"] = gps["lon"]
-        self._display["speed"] = gps["speed"]
+
+        # Compute instantaneous trolley speed (km/h) from encoder distance delta / time delta
+        raw_dist_m = values["raw_dist_m"]
+        ts_us = frame.ts_us
+        if self._speed_last_ts_us is None or ts_us <= self._speed_last_ts_us:
+            self._speed_last_dist = raw_dist_m
+            self._speed_last_ts_us = ts_us
+        else:
+            dt_s = (ts_us - self._speed_last_ts_us) / 1_000_000.0
+            if dt_s >= 0.15:
+                dd_m = abs(raw_dist_m - self._speed_last_dist)
+                inst_kmh = (dd_m / dt_s) * 3.6
+                if inst_kmh < 0.05:
+                    self._speed_kmh = 0.0
+                else:
+                    self._speed_kmh = 0.5 * inst_kmh + 0.5 * self._speed_kmh
+                self._speed_last_dist = raw_dist_m
+                self._speed_last_ts_us = ts_us
+        self._display["speed"] = round(self._speed_kmh, 1)
         self._display["gps_mode"] = gps["gps_mode"]
         self._display["gps_ok"] = gps["gps_ok"]
         self._display["scl_ok"] = frame.scl_ok
         self._display["encoder_ok"] = frame.encoder_ok
         self._display["encoder_count"] = frame.encoder_count
-        self._display["raw_cross_mm"] = cross
+        self._display["raw_cross_mm"] = raw_cross
         self._display["raw_twist_mm_m"] = twist_raw
         self._display["raw_gauge_mm"] = values["gauge"]
         self._display["raw_dist_m"] = values["raw_dist_m"]
+        self._display.update(self._twist_endpoints)
         self._display["ts"] = frame.ts_us
         return dict(self._display)
 

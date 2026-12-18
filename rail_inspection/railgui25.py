@@ -15,7 +15,11 @@ Sensor map (PCB connections):
   Display          → HDMI → omapdrm / xrandr
 """
 
-import sys, os, re, json, csv, time, random, subprocess, hmac, math, shutil
+import sys, os, re, json, csv, time, random, subprocess, hmac, math, shutil, threading, select
+try:
+    import termios
+except ImportError:  # Development hosts such as Windows do not expose serial termios.
+    termios = None
 from datetime import datetime
 from pathlib import Path
 
@@ -23,7 +27,7 @@ from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QPushButton, QFrame, QStackedWidget, QScrollArea,
     QFileDialog, QTextEdit, QSizePolicy, QDialog, QTableWidget,
-    QTableWidgetItem, QHeaderView, QComboBox, QLineEdit, QMessageBox, QDateEdit, QCheckBox, QScroller,
+    QTableWidgetItem, QHeaderView, QComboBox, QLineEdit, QMessageBox, QDateEdit, QCheckBox, QScroller, QProgressBar,
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QProcess, QPoint, QRect, QSize, QEvent, QDate, QObject, QPointF
 from PyQt5.QtGui import (
@@ -1458,34 +1462,75 @@ class NetThread(QThread):
 
     def run(self):
         while True:
-            self.status.emit(self._lte(), self._ping())
+            self.status.emit(self._lte(), self._vpn())
             self.sleep(15)
 
     def _lte(self):
-        preferred = self.cfg.get("lte_iface", "tap0")
-        candidates = [preferred, "tap0", "ppp0", "usb2", "wwan0", "eth0", "eth1"]
-        seen = set()
-        for iface in candidates:
-            if iface in seen:
+        """Return RSSI bars from the EC200U, rather than link/VPN state."""
+        if HW_SIM:
+            return 3
+        if termios is None:
+            return 0
+        preferred = os.environ.get("RAIL_LTE_AT_PORT")
+        ports = ([preferred] if preferred else []) + [
+            f"/dev/ttyUSB{i}" for i in range(9)
+        ]
+        for port in dict.fromkeys(ports):
+            if not os.path.exists(port):
                 continue
-            seen.add(iface)
-            base = f"/sys/class/net/{iface}"
-            if not os.path.exists(base):
-                continue
-            carrier = _sysfs(f"{base}/carrier", "0")
-            state = _sysfs(f"{base}/operstate", "down")
-            if carrier == "1" or iface in {"ppp0", "tap0"} or state in {"up", "unknown"}:
+            try:
+                fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
                 try:
-                    result = subprocess.run(
-                        ["ip", "-4", "addr", "show", "dev", iface],
-                        capture_output=True, text=True, timeout=2)
-                    lines = [ln for ln in result.stdout.splitlines() if "inet " in ln and "169.254." not in ln]
-                    if lines:
-                        return 4 if iface == "tap0" else 3
-                except Exception:
-                    pass
-                return 1
-        return 0 if not HW_SIM else 3
+                    attrs = termios.tcgetattr(fd)
+                    attrs[0] = attrs[1] = attrs[3] = 0
+                    attrs[2] |= termios.CLOCAL | termios.CREAD
+                    attrs[4] = attrs[5] = termios.B115200
+                    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+                    while select.select([fd], [], [], 0)[0]:
+                        os.read(fd, 4096)
+                    os.write(fd, b"AT+CSQ\r")
+                    deadline = time.monotonic() + 2.0
+                    response = b""
+                    while time.monotonic() < deadline:
+                        readable, _, _ = select.select([fd], [], [], 0.2)
+                        if readable:
+                            response += os.read(fd, 4096)
+                            if b"OK" in response or b"ERROR" in response:
+                                break
+                finally:
+                    os.close(fd)
+            except (OSError, termios.error):
+                continue
+            match = re.search(r"\+CSQ:\s*(\d+),", response.decode("ascii", "ignore"))
+            if match:
+                return self._rssi_bars(int(match.group(1)))
+        return 0
+
+    @staticmethod
+    def _rssi_bars(rssi):
+        if rssi < 2 or rssi > 31:
+            return 0
+        if rssi < 10:
+            return 1
+        if rssi < 15:
+            return 2
+        if rssi < 20:
+            return 3
+        return 4
+
+    def _vpn(self):
+        """Return true only when the VPN interface can reach its peer."""
+        if HW_SIM:
+            return True
+        if not os.path.exists("/sys/class/net/tap0"):
+            return False
+        try:
+            result = subprocess.run(
+                ["ping", "-I", "tap0", "-c", "1", "-W", "2", "20.8.0.1"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            return result.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
 
     def _ping(self):
         if HW_SIM: return True
@@ -1563,7 +1608,6 @@ def _row_status(gauge_val, cross_val, twist_val=None, dist_val=None, cfg=None):
 class CSVLogger:
     def __init__(self):
         self._f              = self._w = None
-        self._rows           = []
         self.path            = ""
         self.count           = 0
         self.sampling_distance_m = 0.25
@@ -1591,7 +1635,6 @@ class CSVLogger:
         self._f   = open(self.path, "w", newline="")
         self._w   = csv.DictWriter(self._f, fieldnames=_FIELDS)
         self._w.writeheader()
-        self._rows  = []
         self._hl_s  = hl_sec
         self.count  = 0
 
@@ -1603,8 +1646,17 @@ class CSVLogger:
         except (ValueError, TypeError):
             curr_dist = 0.0
 
-        # Dump every incoming sample with instantaneous (unaveraged) sensor values.
-        self._last_logged_dist = curr_dist
+        step = max(0.25, getattr(self, "sampling_distance_m", 0.25))
+        # Keep the original 5 mm tolerance for encoder rounding at each step.
+        if self._last_logged_dist is not None:
+            delta = abs(curr_dist - self._last_logged_dist)
+            if delta < (step - 0.005):
+                return
+            num_steps = max(1, int(round(delta / step)))
+            direction = 1.0 if curr_dist >= self._last_logged_dist else -1.0
+            self._last_logged_dist += direction * num_steps * step
+        else:
+            self._last_logged_dist = curr_dist
 
         cross = round(float(d.get("raw_cross_mm", d.get("cross", 0))), 2)
         # These are independent Data Entry fields.  Never substitute the
@@ -1646,18 +1698,13 @@ class CSVLogger:
             "Twist": f"{twist_val:.2f}",
             "Twist Status": get_parameter_status("Twist", twist_val),
         }
-        self._rows.append((time.time(), row))
         self._w.writerow(row)
         self._f.flush()
         self.count += 1
 
     def mark(self, hl_sec=30):
-        if not self._w or not self._rows: return
+        if not self._w: return
         self._hl_s = hl_sec
-        self._f.seek(0); self._f.truncate()
-        self._w.writeheader()
-        for ts, row in self._rows:
-            self._w.writerow(row)
         self._f.flush()
 
     def stop(self):
@@ -2504,6 +2551,7 @@ class TopBar(QWidget):
         self._bar_color   = QColor("#4CAF50")
         self._net_txt     = "LTE"
         self._net_col     = QColor("#4CAF50")
+        self._vpn_ok      = False
         self._sensor_txt  = "SENSOR OK"
         self._sensor_ok   = True
         self._bat_pct     = None
@@ -2559,6 +2607,16 @@ class TopBar(QWidget):
         p.setPen(self._net_col)
         p.drawText(x, 0, 55, H, Qt.AlignVCenter | Qt.AlignLeft, self._net_txt)
         x += 55
+
+        vpn_col = QColor("#4CAF50") if self._vpn_ok else QColor("#EF5350")
+        p.setBrush(vpn_col)
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(x, cy - 6, 12, 12)
+        x += 16
+        p.setFont(f_mono_sm)
+        p.setPen(vpn_col)
+        p.drawText(x, 0, 30, H, Qt.AlignVCenter | Qt.AlignLeft, "VPN")
+        x += 30
 
         x += 6
         p.fillRect(x, cy - 8, 1, 16, QColor("#3A4555"))
@@ -2801,7 +2859,7 @@ class TopBar(QWidget):
             self._bat_sub = ""
         self.update()
 
-    def update_net(self, bars, cloud):
+    def update_net(self, bars, vpn_ok):
         self._bar_count = max(0, min(4, bars))
         if bars >= 3:
             self._bar_color = QColor("#4CAF50");  self._net_col = QColor("#4CAF50")
@@ -2809,15 +2867,11 @@ class TopBar(QWidget):
             self._bar_color = QColor("#FF9800");  self._net_col = QColor("#FF9800")
         else:
             self._bar_color = QColor("#EF5350");  self._net_col = QColor("#EF5350")
-        if bars == 4:
-            self._net_txt = "VPN"
-        elif bars > 0:
-            self._net_txt = "LTE"
-        else:
-            self._net_txt = "NO LTE"
+        self._net_txt = "LTE" if bars > 0 else "NO LTE"
+        self._vpn_ok = bool(vpn_ok)
         self.setToolTip(
-            ("VPN & LTE connected" if bars == 4 else ("LTE link connected" if bars > 0 else "LTE link unavailable"))
-            + ("; cloud reachable" if cloud else "; cloud unavailable")
+            ("LTE RSSI available" if bars > 0 else "LTE RSSI unavailable")
+            + ("; VPN connected" if self._vpn_ok else "; VPN unavailable")
         )
         self.update()
 
@@ -2994,10 +3048,22 @@ class MetricCard(QFrame):
             " font-family: 'Inter','DM Sans','Liberation Sans',sans-serif;"
             " font-size: 11pt; font-weight: 600; letter-spacing: 1.2px;")
 
+        self._mid_lbl = None
+        if self.key == "dist":
+            self._mid_lbl = QLabel("SPEED: 0.0 km/h")
+            self._mid_lbl.setAlignment(Qt.AlignCenter)
+            self._mid_lbl.setStyleSheet(
+                "background: transparent; border: none;"
+                " color: #1565C0;"
+                " font-family: 'Roboto Mono','Courier New',monospace;"
+                " font-size: 11pt; font-weight: 700;")
+
         self._badge = QLabel("NOMINAL")
         self._badge.setAlignment(Qt.AlignCenter)
 
         hdr_l.addWidget(self._title, 1)
+        if self._mid_lbl is not None:
+            hdr_l.addWidget(self._mid_lbl, 1)
         hdr_l.addWidget(self._badge)
 
         rule = QFrame()
@@ -3104,6 +3170,17 @@ class MetricCard(QFrame):
             f"color:{color}; background:transparent; border:none;"
             f" font-family:'Inter','DM Sans','Liberation Sans',sans-serif;"
             f" font-size:{font_size}pt; font-weight:700; letter-spacing:-1.5px;")
+
+    def set_speed(self, speed_kmh):
+        if self._mid_lbl is None:
+            return
+        try:
+            spd = float(speed_kmh)
+        except (TypeError, ValueError):
+            spd = 0.0
+        txt = f"SPEED: {spd:.1f} km/h"
+        if self._mid_lbl.text() != txt:
+            self._mid_lbl.setText(txt)
 
     def refresh(self, val):
         self._last_raw_val = val
@@ -4645,24 +4722,43 @@ class _UsbExportWorker(QThread):
     """Runs USB export helper off the GUI thread so touchscreen UI stays responsive."""
 
     done = pyqtSignal(int, str)
+    progress = pyqtSignal(str)
 
     def __init__(self, command, parent=None):
         super().__init__(parent)
         self.command = list(command)
 
     def run(self):
+        process = None
         try:
-            result = subprocess.run(
+            process = subprocess.Popen(
                 self.command,
-                capture_output=True,
                 text=True,
-                timeout=180,
+                encoding="utf-8",
+                errors="replace",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=1,
             )
-            detail = (result.stdout or result.stderr or "").strip()
-            self.done.emit(int(result.returncode), detail)
-        except subprocess.TimeoutExpired:
-            self.done.emit(-1, "Export timed out. Do not remove the USB drive; try again.")
+            output = []
+
+            def read_output():
+                for line in process.stdout:
+                    line = line.rstrip("\r\n")
+                    if line.startswith("EXPORT_PROGRESS "):
+                        self.progress.emit(line[len("EXPORT_PROGRESS "):])
+                    elif line:
+                        output.append(line)
+
+            reader = threading.Thread(target=read_output, daemon=True)
+            reader.start()
+            returncode = process.wait()
+            reader.join()
+            self.done.emit(int(returncode), "\n".join(output).strip())
         except Exception as exc:
+            if process and process.poll() is None:
+                process.kill()
+                process.wait()
             self.done.emit(-2, str(exc))
 
 
@@ -4770,6 +4866,13 @@ class CSVViewerPage(QWidget):
         self._row_lbl = QLabel("")
         self._row_lbl.setStyleSheet("color:#444; font-size:8pt; font-family:'Courier New';")
         rl.addWidget(self._row_lbl)
+
+        self._export_progress = QProgressBar()
+        self._export_progress.setRange(0, 100)
+        self._export_progress.setValue(0)
+        self._export_progress.setFormat("%p%")
+        self._export_progress.setVisible(False)
+        rl.addWidget(self._export_progress)
 
         self._table = QTableWidget()
         self._table.setStyleSheet(
@@ -4972,13 +5075,60 @@ class CSVViewerPage(QWidget):
             self._export_btn.setEnabled(False)
         if hasattr(self, "_row_lbl"):
             self._row_lbl.setText("Exporting to USB drive in background...")
+        if hasattr(self, "_export_progress"):
+            self._export_progress.setValue(0)
+            self._export_progress.setFormat("Starting USB export...")
+            self._export_progress.setVisible(True)
         self._usb_worker = _UsbExportWorker(command, self)
+        self._usb_worker.progress.connect(self._on_usb_export_progress)
         self._usb_worker.done.connect(self._on_usb_export_done)
         self._usb_worker.start()
+
+    def _on_usb_export_progress(self, payload):
+        try:
+            status = json.loads(payload)
+            current = int(status["current"])
+            total = int(status["total"])
+            stage = str(status["stage"])
+            filename = str(status.get("file", ""))
+            stage_progress, stage_label = {
+                "preparing_csv": (0.00, "Preparing CSV"),
+                "csv_ready": (0.10, "CSV ready"),
+                "creating_excel": (0.10, "Creating Excel"),
+                "excel_created": (0.35, "Excel created"),
+                "encrypting_excel": (0.35, "Encrypting Excel"),
+                "excel_encrypted": (0.60, "Excel encrypted"),
+                "building_zip": (0.60, "Building protected ZIP"),
+                "zip_built": (0.80, "ZIP built"),
+                "verifying_zip": (0.80, "Verifying archive"),
+                "zip_verified": (0.90, "Archive verified"),
+                "writing_usb": (0.90, "Writing to USB"),
+                "file_written": (0.98, "Survey saved"),
+                "finalizing_usb": (0.99, "Finalizing USB writes"),
+                "done": (1.00, "Export complete"),
+            }[stage]
+            percent = int(((current - 1 + stage_progress) / total) * 100)
+            if hasattr(self, "_export_progress"):
+                self._export_progress.setValue(percent)
+                self._export_progress.setFormat("%p%")
+            if hasattr(self, "_row_lbl"):
+                progress_text = f"{current}/{total} — {stage_label}"
+                if filename:
+                    progress_text += f": {filename}"
+                self._row_lbl.setText(progress_text)
+        except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+            if hasattr(self, "_row_lbl"):
+                self._row_lbl.setText(f"USB export progress update error: {exc}")
 
     def _on_usb_export_done(self, returncode, detail):
         if hasattr(self, "_export_btn"):
             self._export_btn.setEnabled(True)
+        if hasattr(self, "_export_progress"):
+            if returncode == 0:
+                self._export_progress.setValue(100)
+                self._export_progress.setFormat("Export complete")
+            else:
+                self._export_progress.setFormat("Stopped at %p%")
         text = detail or "USB export failed."
         if hasattr(self, "_row_lbl"):
             self._row_lbl.setText(text.splitlines()[0])
@@ -5405,6 +5555,8 @@ class DashboardPage(QWidget):
         for key, card in self._cards.items():
             if key in d:
                 card.refresh(d[key])
+        if "dist" in self._cards and "speed" in d:
+            self._cards["dist"].set_speed(d["speed"])
 
     def set_session(self, n, running, path=""):
         col  = NEON if running else "#8A94A6"
@@ -5518,7 +5670,7 @@ class TrackApp(QWidget):
 
         initial_mode = gauge_limits_for_mode(self.cfg)[0]
         self.dash = DashboardPage(initial_mode=initial_mode)
-        self.dash.update_data({"gauge": 0.0, "cross": 0.0, "twist": 0.0, "dist": 0.0})
+        self.dash.update_data({"gauge": 0.0, "cross": 0.0, "twist": 0.0, "dist": 0.0, "speed": 0.0})
         self.dash.sig_toggle.connect(self._on_toggle)
         self.dash.sig_pause.connect(self._on_pause)
         self.dash.sig_entry.connect(lambda: self._goto(2))
@@ -5715,7 +5867,7 @@ class TrackApp(QWidget):
             QTimer.singleShot(200, self._check_storage_usage)
         else:
             self.sensor.reset()
-            self.dash.update_data({"gauge": 0.0, "cross": 0.0, "twist": 0.0, "dist": 0.0})
+            self.dash.update_data({"gauge": 0.0, "cross": 0.0, "twist": 0.0, "dist": 0.0, "speed": 0.0})
             self.logger.stop()
 
     def _on_pause(self, paused):
